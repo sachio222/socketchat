@@ -5,6 +5,7 @@
 //! commands came. Events nobody asked for, such as a message from someone
 //! else, print as soon as the server pushes them.
 
+mod events;
 mod input;
 mod links;
 pub mod protocol;
@@ -17,7 +18,6 @@ use std::time::Duration;
 use socketchat_core::client::{
     connection_lost, post_outcome_unknown, suite_text, Client, Event, HeldEnd, SendOutcome,
 };
-use socketchat_core::files::FileOffer;
 use socketchat_core::net::NetError;
 use socketchat_core::sanitize::{clean_name, clean_text};
 use socketchat_core::settings::WhoCanInvite;
@@ -25,6 +25,7 @@ use socketchat_core::CoreError;
 use socketchat_proto::msg::{FileId, GroupId};
 
 use crate::{group_by_name, group_name, Fail};
+use events::{announce, hex, print};
 use input::{split_lines, Input, MAX_LINE};
 use links::Links;
 use protocol::{parse, Command, ErrorCode, MemberStatus, Out};
@@ -38,7 +39,7 @@ const IDLE_PIPE: Duration = Duration::from_secs(60);
 const FAILED_SYNC_REST: Duration = Duration::from_secs(1);
 
 /// Prints one event as one line.
-fn emit(out: &Out) -> Result<(), Fail> {
+pub(super) fn emit(out: &Out) -> Result<(), Fail> {
     let text = protocol::line(out);
     let mut stdout = std::io::stdout().lock();
     stdout
@@ -54,72 +55,6 @@ pub fn report_open_failure(text: &str) {
     let _ = emit(&Out::error(None, None, ErrorCode::Failed, clean_text(text)));
 }
 
-/// The events the client kept, as events to print, and for each message
-/// among them its room and `seq`, to mark read once it is printed.
-fn outs(c: &Client, events: Vec<Event>) -> (Vec<Out>, Vec<(GroupId, u64)>) {
-    let mut closed: Vec<GroupId> = Vec::new();
-    let mut outs = Vec::new();
-    let mut read = Vec::new();
-    for e in events {
-        match e {
-            Event::Message { group, line } => {
-                read.push((group, line.seq));
-                outs.push(Out::Message {
-                    group: group_name(c, group),
-                    from: clean_name(&line.sender),
-                    text: clean_text(&line.text),
-                    at: i64::try_from(line.sent_unix).unwrap_or(i64::MAX),
-                    seq: line.seq,
-                    notice: line.notice,
-                });
-            }
-            Event::FileOffered { group, file, seq } => {
-                read.push((group, seq));
-                outs.push(Out::File {
-                    group: group_name(c, group),
-                    from: clean_name(&sender_of(c, group, &file)),
-                    file: hex(&file.id.0),
-                    name: clean_text(&file.name),
-                    size: file.size,
-                    mime: clean_text(&file.mime),
-                });
-            }
-            Event::Warning(w) => outs.push(Out::Warning {
-                text: clean_text(&w),
-            }),
-            // Each server's connection is read from the client after the
-            // sync (`Links::update`), which names the server.
-            Event::Disconnected | Event::Reconnected => {}
-            // A closed room is followed by `Left`; say it once.
-            Event::Closed { group, name, .. } => {
-                closed.push(group);
-                outs.push(Out::Closed {
-                    group: room_name(&name),
-                });
-            }
-            Event::Left { group, name } if !closed.contains(&group) => outs.push(Out::Closed {
-                group: room_name(&name),
-            }),
-            _ => {}
-        }
-    }
-    (outs, read)
-}
-
-/// Who offered `file` in room `gid`, as the profile names them.
-fn sender_of(c: &Client, gid: GroupId, file: &FileOffer) -> String {
-    c.shared_files(gid)
-        .into_iter()
-        .find(|f| f.offer.id == file.id)
-        .map(|f| f.from)
-        .unwrap_or_else(|| "someone".into())
-}
-
-/// A file id as the events write it: lowercase hex.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// The file id a command names, or None when `text` is not 32 lowercase
 /// hex digits.
 fn file_id(text: &str) -> Option<FileId> {
@@ -132,50 +67,6 @@ fn file_id(text: &str) -> Option<FileId> {
         *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
     }
     Some(FileId(id))
-}
-
-/// A room's name for an event after the room is gone.
-fn room_name(name: &str) -> String {
-    let name = clean_name(name);
-    if name.is_empty() {
-        "a chat".into()
-    } else {
-        name
-    }
-}
-
-/// Prints `events`, then who came and went. The messages printed are
-/// marked read in the profile, as the chat screen marks what it shows: the
-/// program reading stdout is the reader. A message that could not be
-/// printed stays unread.
-fn print(c: &mut Client, roster: &mut Roster, events: Vec<Event>) -> Result<(), Fail> {
-    for out in roster.links.update(c) {
-        emit(&out)?;
-    }
-    let (outs, read) = outs(c, events);
-    for out in outs {
-        emit(&out)?;
-    }
-    for (gid, seq) in read {
-        if let Err(e) = c.mark_seen_upto(gid, seq) {
-            emit(&Out::Warning {
-                text: clean_text(&format!(
-                    "Could not mark the messages in {} as read: {e}",
-                    group_name(c, gid)
-                )),
-            })?;
-        }
-    }
-    for out in roster.update(c) {
-        emit(&out)?;
-    }
-    Ok(())
-}
-
-/// Prints what the client has kept, then who came and went.
-fn announce(c: &mut Client, roster: &mut Roster) -> Result<(), Fail> {
-    let events = c.take_events();
-    print(c, roster, events)
 }
 
 /// What a sync found that a waiting send cares about.
@@ -695,9 +586,9 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
         let until = roster.rest_until;
         tokio::select! {
             input = lines.recv() => {
-                let Some(input) = input else { return Ok(()) };
+                let Some(input) = input else { return events::purge(&mut c) };
                 if let Flow::Quit = answer(&mut c, &mut roster, input).await? {
-                    return Ok(());
+                    return events::purge(&mut c);
                 }
             }
             tried = roster.links.next() => {

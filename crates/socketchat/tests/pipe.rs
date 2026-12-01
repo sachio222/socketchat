@@ -1183,3 +1183,40 @@ fn pipe_upload_whose_answer_is_lost_is_outcome_unknown() {
     assert!(o.status.success(), "{}", out(&o));
     assert!(!out(&o).contains("cut.bin"), "{}", out(&o));
 }
+
+/// The ended rooms a profile still holds, with how many lines each keeps,
+/// read from its store directly: opening it as a client would delete the
+/// read ones first.
+fn ended_on_disk(home: &Path) -> Vec<(String, usize)> {
+    let (store, _) = socketchat_core::store::Store::open(home, pass()).unwrap();
+    store
+        .ended_rooms()
+        .unwrap()
+        .into_iter()
+        .map(|e| {
+            let lines = store.messages(&e.id, 1000).unwrap().len();
+            (e.name, lines)
+        })
+        .collect()
+}
+
+#[test]
+fn pipe_deletes_a_room_that_ends_while_it_runs() {
+    let (_s, _home, ada, bo) = demo_room();
+    let mut pb = PipeProc::start(&bo);
+    pb.wait_for("ready", SECS);
+    let mut pa = PipeProc::start(&ada);
+    pa.wait_for("ready", SECS);
+    pa.send(r#"{"op":"send","group":"Demo","text":"before the end"}"#);
+    pa.wait_for("sent", SECS);
+    let m = pb.wait_for("message", SECS);
+    assert_eq!(m["text"], "before the end", "{m}");
+    pa.send(r#"{"op":"remove","id":"r","group":"Demo","member":"bo"}"#);
+    pa.wait_for("removed", SECS);
+    let closed = pb.wait_for("closed", SECS);
+    assert_eq!(closed["group"], "Demo", "{closed}");
+    pb.send(r#"{"op":"quit"}"#);
+    assert_eq!(pb.exit(Duration::from_secs(5)).code(), Some(0));
+    let ended = ended_on_disk(&bo);
+    assert!(ended.is_empty(), "Bo's profile still holds {ended:?}");
+}
