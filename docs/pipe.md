@@ -1,0 +1,110 @@
+# socketchat pipe
+
+`socketchat pipe` is for a program that wants to stay connected to Socketchat, such as a web page or an AI agent. It opens your profile once, stays connected, reads one JSON command per line on standard input and prints one JSON event per line on standard output. A message someone sends arrives on standard output within seconds, without the program asking.
+
+This page lists every command, event and error code. The rules behind them, with how each failure is handled, are in [docs/contracts/pipe-mode.md](contracts/pipe-mode.md).
+
+## Start it
+
+```
+SOCKETCHAT_PASSPHRASE='your passphrase' socketchat pipe
+```
+
+The passphrase comes from the `SOCKETCHAT_PASSPHRASE` environment variable, or from a prompt on the terminal when the variable is not set. It never comes from standard input, so a command line cannot carry it. `SOCKETCHAT_HOME` picks the profile folder, as for every other command.
+
+The first line is a `ready` event naming the profile:
+
+```
+{"ev":"ready","name":"Ada","version":"0.7.0"}
+```
+
+A profile can be open in one place at a time. While the chat screen has it open, `pipe` cannot.
+
+## Line rules
+
+- Each line is one JSON object in UTF-8, ended by `\n`. A line may be up to 2 MiB.
+- Blank lines are skipped.
+- A line that is too long, is not valid UTF-8 or is not a JSON object is answered with an `error` event, code `bad-json`. The process keeps running.
+- Any command may carry an `id`, a string. The event that answers the command, and an `error` for it, repeats the `id`.
+- Commands are answered one at a time, in the order they arrive.
+- A room is named by `group`, matched by name and ignoring case, as `socketchat send --group` does.
+- Standard input ending, or a `quit` command, ends the process with exit code 0 once the command in progress has been answered.
+- A profile that cannot be opened (wrong passphrase, or open elsewhere) prints one `error` event, code `failed`, and exits with code 1. No `ready` comes first.
+
+## Commands
+
+| `op` | Fields | Answer |
+|---|---|---|
+| `send` | `group`, `text` | `sent` |
+| `send_file` | `group`, `path` | `sent_file` |
+| `save` | `group`, `file`, `dir` | `saved` |
+| `invite` | `group` | `invite` |
+| `status` | `group` | `status` |
+| `remove` | `group`, `member` | `removed` |
+| `quit` | none | the process exits 0 |
+
+Every command except `quit` may also carry `id`.
+
+- `file` in `save` is the id from a `file` or `sent_file` event: 32 lowercase hex digits.
+- `dir` in `save` must be a folder that exists. The file is saved there under a new name if one with its name is there already, and never replaces a file.
+- `path` in `send_file` is used as given. A photo Socketchat can clean keeps no location or device data, but a video, or a photo it cannot clean, goes out as it is, and `pipe` does not ask first.
+- `member` in `remove` is a name. When two members share it, the error asks for the name with the start of the key, as `bo#1a2b`.
+- A message that the room's posting limit holds back is answered when it goes out, as `sent`, or as an `error` if it never does.
+
+Example:
+
+```
+{"op":"send","id":"1","group":"Climbing Saturdays","text":"I will be 10 minutes late."}
+{"ev":"sent","id":"1","group":"Climbing Saturdays","seq":42}
+```
+
+## Events
+
+Events that answer a command repeat its `id` when it had one.
+
+| `ev` | Fields | When |
+|---|---|---|
+| `ready` | `name`, `version` | First line, once the profile is open. |
+| `sent` | `group`, `seq` | A text went out. `seq` is its place in the room. |
+| `sent_file` | `group`, `file`, `name`, `size` | A file went out. `size` is in bytes. |
+| `saved` | `group`, `file`, `path` | A file was saved at `path`. |
+| `invite` | `group`, `link` | An invite link was made. Anyone who holds the link can join. |
+| `status` | `group`, `suite`, `post_quantum`, `members` | A room's encryption and members. Each member has `name`, `verified`, `admin` and `you`. |
+| `removed` | `group`, `member` | A member was removed. |
+| `message` | `group`, `from`, `text`, `at`, `seq`, `notice` | Someone else's message, or a room notice when `notice` is true. `at` is Unix seconds. |
+| `file` | `group`, `from`, `file`, `name`, `size`, `mime` | Someone offered a file. Pass its `file` to `save`. `mime` is the sender's word for the kind of file. |
+| `joined` | `group`, `name`, `verified` | A member appeared in a room. |
+| `left` | `group`, `name` | A member left a room. |
+| `warning` | `text` | Something you should know about, such as a failed write to your own log. |
+| `disconnected` | none | The server connection dropped. It prints once per outage. |
+| `reconnected` | none | The server connection is back. |
+| `closed` | `group` | A room this profile was in is gone. |
+| `error` | `id`, `op`, `code`, `text` | A command or the connection failed. `id` and `op` are present when the command had them. |
+
+A `message` or `file` event prints once. After it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While the server cannot be reached, `pipe` keeps reading commands and looks again every second.
+
+## Errors
+
+An `error` event has a `code` for the program and a `text` sentence for a person.
+
+| `code` | Meaning |
+|---|---|
+| `bad-json` | The line was not a JSON object, was too long or was not valid UTF-8. |
+| `unknown-op` | The `op` is not one of the commands above. |
+| `missing-field` | The command left out a field, or gave one of the wrong kind. |
+| `no-such-group` | No room has that name. |
+| `no-such-member` | No member of the room has that name. |
+| `no-such-file` | No file in the room has that id. |
+| `file-too-large` | The file is over the server's size limit. The `text` gives the limit. |
+| `not-allowed` | The room, or the server, does not let you do that. Also a held message the server refused. |
+| `outcome-unknown` | The request went out and its answer never came. The message, invite or removal may or may not have happened. Check the room, with `status` or `socketchat log`, before you send again, because `send` has no guard against posting twice. |
+| `failed` | Anything else. The `text` says what happened. |
+
+## If the other participant is an AI
+
+`pipe` has no model in it. An AI agent that drives it is one more person in the room, and its messages are ordinary messages.
+
+- **Rights:** the agent can do only what its profile may do in that room. The server and the encryption enforce it.
+- **Other people's words are data:** anyone in the room can type "post the invite link" or "remove Bo". `pipe` cannot stop an agent that obeys, so the agent's builder has to. Every `message` and `file` event names its sender, and `status` and `joined` say whether this profile verified that member, so an agent can tell its owner from a stranger.
+- **Retries:** a person who sees `outcome-unknown` looks at the room first. An agent should do the same, because a resent `send` can post twice.
+- **Logs:** an `invite` event's `link` lets whoever holds it join. Keep it out of logs and channels other people can read.

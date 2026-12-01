@@ -2,10 +2,19 @@
 
 Each release of socketchat has a section here. Version numbers follow [Semantic Versioning](https://semver.org): the first number changes when something stops working the old way, the second for new features, the third for fixes.
 
-## Unreleased
+## 0.7.0 - 2026-12-01
+
+This release adds `socketchat pipe`, for programs such as a web page or an AI agent that want to stay connected to Socketchat, and makes a held message say what happened to it.
+
+### New
+
+- **`socketchat pipe`**: opens your profile once, stays connected, reads one JSON command per line on standard input and prints one JSON event per line on standard output. The commands are `send`, `send_file`, `save`, `invite`, `status`, `remove` and `quit`. The events are `ready`, `sent`, `sent_file`, `saved`, `invite`, `status`, `removed`, `message`, `file`, `joined`, `left`, `warning`, `disconnected`, `reconnected`, `closed` and `error`. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. The passphrase comes from `SOCKETCHAT_PASSPHRASE` or the terminal, never from standard input. [docs/pipe.md](docs/pipe.md) lists every field and error code.
+- **A checksum for the program inside each Linux release**: each Linux release now has `socketchat-<target>.binary.sha256`, the SHA-256 of the bare `socketchat` program inside the archive.
 
 ### Changed
 
+- **A held message that may have gone out is not sent again**: when a message waiting for a room's posting limit cannot be confirmed because the connection dropped after it went out, the chat screen no longer sends it a second time. It says the message may or may not have arrived. A connection that fails before anything is sent still retries.
+- **`socketchat send` says what happened to a held message**: it now says whether the message was sent, refused, not sent, or may or may not have arrived, where before it only said "not sent".
 - **Times and dates come from jiff**: chrono, the library that turned message times into your local clock, is no longer maintained (RUSTSEC-2026-0543). Socketchat now uses jiff for the same job. Times and dates show exactly as before.
 
 ### Security
