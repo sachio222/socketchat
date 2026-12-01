@@ -5,20 +5,23 @@
 //! commands came. Events nobody asked for, such as a message from someone
 //! else, print as soon as the server pushes them.
 
+mod input;
 pub mod protocol;
+mod roster;
 
-use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::time::Duration;
 
 use socketchat_core::client::{
     connection_lost, post_outcome_unknown, Client, Event, HeldEnd, SendOutcome,
 };
 use socketchat_core::sanitize::{clean_name, clean_text};
-use socketchat_proto::msg::{GroupId, Key};
+use socketchat_proto::msg::GroupId;
 
 use crate::{group_by_name, group_name, Fail};
+use input::{split_lines, Input, MAX_LINE};
 use protocol::{parse, Command, ErrorCode, Out};
+use roster::Roster;
 
 /// How long the loop waits for the server before it syncs anyway. A push
 /// ends the wait at once, so a quiet room costs nothing.
@@ -27,64 +30,6 @@ const IDLE_PIPE: Duration = Duration::from_secs(60);
 /// How long the loop rests between tries while the server is out of reach.
 /// A command waits at most this long to be read.
 const OFFLINE_RETRY: Duration = Duration::from_secs(1);
-
-/// The longest command line read, in bytes. A longer line is discarded as it
-/// arrives and answered with `bad-json`, so memory stays bounded.
-const MAX_LINE: usize = 2 * 1024 * 1024;
-
-/// What the reader thread hands the loop.
-#[derive(Debug, PartialEq, Eq)]
-enum Input {
-    /// One line, without its newline.
-    Line(Vec<u8>),
-    /// A line over the cap, which was dropped.
-    TooLong,
-}
-
-/// Reads `r` a line at a time and gives each to `give`, which says whether
-/// to go on. A line over `cap` bytes is dropped as it is read, never held.
-fn split_lines<R: BufRead>(mut r: R, cap: usize, mut give: impl FnMut(Input) -> bool) {
-    let mut line = Vec::new();
-    let mut over = false;
-    loop {
-        let chunk = match r.fill_buf() {
-            Ok(chunk) => chunk,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        };
-        if chunk.is_empty() {
-            // The input ended; a last line may have had no newline.
-            if over {
-                give(Input::TooLong);
-            } else if !line.is_empty() {
-                give(Input::Line(line));
-            }
-            return;
-        }
-        let end = chunk.iter().position(|&b| b == b'\n');
-        let take = end.unwrap_or(chunk.len());
-        if !over {
-            if line.len() + take > cap {
-                over = true;
-                line = Vec::new();
-            } else {
-                line.extend_from_slice(&chunk[..take]);
-            }
-        }
-        r.consume(take + usize::from(end.is_some()));
-        if end.is_some() {
-            let item = if over {
-                Input::TooLong
-            } else {
-                Input::Line(std::mem::take(&mut line))
-            };
-            over = false;
-            if !give(item) {
-                return;
-            }
-        }
-    }
-}
 
 /// Prints one event as one line.
 fn emit(out: &Out) -> Result<(), Fail> {
@@ -101,115 +46,6 @@ fn emit(out: &Out) -> Result<(), Fail> {
 pub fn report_open_failure(text: &str) {
     // The failure itself is what the caller reports next.
     let _ = emit(&Out::error(None, None, ErrorCode::Failed, clean_text(text)));
-}
-
-/// One member of a room as the last sync left it.
-struct Seen {
-    key: Key,
-    name: String,
-    verified: bool,
-}
-
-/// What the last sync left: who is in each room, so the next can say who
-/// came and who went, and whether the server connection is down, so that
-/// `disconnected` prints once per outage and not once per failed retry.
-struct Roster {
-    rooms: HashMap<GroupId, Vec<Seen>>,
-    offline: bool,
-}
-
-impl Roster {
-    /// The members of every room this profile is in, other than itself.
-    fn members(c: &Client) -> HashMap<GroupId, Vec<Seen>> {
-        c.groups()
-            .into_iter()
-            .filter(|g| !g.left)
-            .map(|g| {
-                let people = c
-                    .members(g.id)
-                    .into_iter()
-                    .filter(|m| !m.me)
-                    .map(|m| Seen {
-                        key: m.key,
-                        name: clean_name(&m.name),
-                        verified: m.verified,
-                    })
-                    .collect();
-                (g.id, people)
-            })
-            .collect()
-    }
-
-    /// The rooms as they are now, with nothing reported.
-    fn of(c: &Client) -> Roster {
-        Roster {
-            rooms: Roster::members(c),
-            offline: false,
-        }
-    }
-
-    /// Turns what the client reported into the connection events to print,
-    /// once per change. `synced` is whether a sync ran and ended without
-    /// error. A lost connection prints `disconnected` the first time; a sync
-    /// that then finds none lost prints `reconnected`. (The client says
-    /// `reconnected` only for a connection it still held, which a sync
-    /// that saw the loss has already dropped, so its word is not used.)
-    fn link(&mut self, outs: Vec<Out>, synced: bool) -> Vec<Out> {
-        let lost = outs.iter().any(|o| matches!(o, Out::Disconnected));
-        let mut rest: Vec<Out> = outs
-            .into_iter()
-            .filter(|o| !matches!(o, Out::Disconnected | Out::Reconnected))
-            .collect();
-        if lost && !self.offline {
-            self.offline = true;
-            rest.insert(0, Out::Disconnected);
-        } else if !lost && synced && self.offline {
-            self.offline = false;
-            rest.insert(0, Out::Reconnected);
-        }
-        rest
-    }
-
-    /// Notes that a command found the server out of reach before any sync
-    /// did, and gives the `disconnected` to print, once per outage.
-    fn went_offline(&mut self) -> Option<Out> {
-        (!std::mem::replace(&mut self.offline, true)).then_some(Out::Disconnected)
-    }
-
-    /// `joined` and `left` events for what changed since the last call. A
-    /// room seen for the first time is taken as it is, with nothing
-    /// reported, and a room that is gone is dropped quietly.
-    fn update(&mut self, c: &Client) -> Vec<Out> {
-        let now = Roster::members(c);
-        let mut outs = Vec::new();
-        for (gid, people) in &now {
-            let Some(before) = self.rooms.get(gid) else {
-                continue;
-            };
-            let group = group_name(c, *gid);
-            for p in people
-                .iter()
-                .filter(|p| !before.iter().any(|b| b.key == p.key))
-            {
-                outs.push(Out::Joined {
-                    group: group.clone(),
-                    name: p.name.clone(),
-                    verified: p.verified,
-                });
-            }
-            for b in before
-                .iter()
-                .filter(|b| !people.iter().any(|p| p.key == b.key))
-            {
-                outs.push(Out::Left {
-                    group: group.clone(),
-                    name: b.name.clone(),
-                });
-            }
-        }
-        self.rooms = now;
-        outs
-    }
 }
 
 /// The events the client kept, as events to print.
@@ -535,39 +371,9 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     #[test]
     fn idle_wait_lets_a_quiet_room_rest() {
         assert!(IDLE_PIPE >= Duration::from_secs(60));
-    }
-
-    fn lines(bytes: &[u8], cap: usize) -> Vec<Input> {
-        let mut got = Vec::new();
-        split_lines(Cursor::new(bytes.to_vec()), cap, |i| {
-            got.push(i);
-            true
-        });
-        got
-    }
-
-    #[test]
-    fn lines_split_at_newlines_and_a_last_line_needs_no_newline() {
-        assert_eq!(
-            lines(b"ab\n\ncd", 10),
-            vec![
-                Input::Line(b"ab".to_vec()),
-                Input::Line(Vec::new()),
-                Input::Line(b"cd".to_vec())
-            ]
-        );
-    }
-
-    #[test]
-    fn a_line_over_the_cap_is_dropped_and_the_next_still_reads() {
-        assert_eq!(
-            lines(b"abcdefgh\nok\nzzzzzzzzzzzz", 4),
-            vec![Input::TooLong, Input::Line(b"ok".to_vec()), Input::TooLong]
-        );
     }
 }
