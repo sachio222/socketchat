@@ -2,7 +2,7 @@
 //! each server's state is, errors that name the server, and forgetting a
 //! server this computer can no longer use.
 
-use socketchat_core::client::{server_text, ServerState};
+use socketchat_core::client::{server_text, Event, ServerState};
 use socketchat_testkit::{settle, TestClient, TestServer};
 
 /// The server ID behind the `n`th row (from 1) of `servers()`.
@@ -309,4 +309,72 @@ async fn forgetting_a_server_deletes_its_ended_rooms_too() {
     assert!(!a.messages(elsewhere, 10).is_empty());
     let a = a.reopen().await;
     assert!(!a.groups().iter().any(|g| g.id == there));
+}
+
+/// A server whose round fails for a reason other than the connection does
+/// not cost the other servers their round: their news still comes in, and
+/// the error comes back once every server had its turn.
+#[tokio::test]
+async fn one_server_failing_does_not_stop_the_others_round() {
+    let (s1, s2) = (TestServer::start().await, TestServer::start().await);
+    let mut a = TestClient::new(&s1, "Ada").await;
+    a.join(&s2.server_invite()).await.unwrap();
+    let (one, two) = (nth(&a, 1), nth(&a, 2));
+    assert!(one < two, "a sync goes through servers in id order");
+    let first = a.create_group_at(one, "Old crew").await.unwrap();
+    let second = a.create_group_at(two, "New crew").await.unwrap();
+    let mut b = TestClient::new(&s2, "Bo").await;
+    b.join(&a.invite(Some(second), false).await.unwrap().0)
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b]).await;
+    a.take_events();
+    b.send_text(second, "news from the second server")
+        .await
+        .unwrap();
+    a.test_fail_rounds_on(first);
+    let e = a.sync().await.unwrap_err();
+    assert_eq!(e.to_string(), "this server's round was broken for a test");
+    let got: Vec<String> = a
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Message { group, line } if group == second => Some(line.text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, ["news from the second server"]);
+}
+
+/// A sync can leave out a server that is down, and a connection to it can
+/// be made apart from the client and taken in afterwards: a failed try is
+/// that server's state, and a good one makes it live again.
+#[tokio::test]
+async fn a_dead_server_is_skipped_then_dialled_and_adopted() {
+    let (mut s1, s2) = (TestServer::start().await, TestServer::start().await);
+    let mut a = TestClient::new(&s1, "Ada").await;
+    a.join(&s2.server_invite()).await.unwrap();
+    let (one, two) = (nth(&a, 1), nth(&a, 2));
+    a.create_group_at(one, "Old crew").await.unwrap();
+    a.create_group_at(two, "New crew").await.unwrap();
+    a.sync().await.unwrap();
+    stop(&s1).await;
+    a.sync_except(&[one]).await.unwrap();
+    let alive: Vec<(i64, bool)> = a.links().into_iter().map(|l| (l.id, l.alive)).collect();
+    assert_eq!(alive, [(one, false), (two, true)]);
+    let tried = a.dial(one).expect("a known server").await;
+    assert_eq!(tried.server_id(), one);
+    assert!(a.adopt(tried).await.is_err(), "the server is down");
+    assert_eq!(
+        a.servers(None)[0].state,
+        ServerState::Unreachable("connection refused".into())
+    );
+    s1.restart().await;
+    let tried = a.dial(one).expect("a known server").await;
+    a.adopt(tried).await.unwrap();
+    assert!(a.links().iter().all(|l| l.alive), "{:?}", a.links());
+    assert_eq!(
+        a.links()[0].text,
+        server_text("127.0.0.1", s1.addr().port())
+    );
 }

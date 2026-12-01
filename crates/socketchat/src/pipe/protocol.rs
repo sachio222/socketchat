@@ -171,10 +171,18 @@ pub enum Out {
     Left { group: String, name: String },
     /// Something the person should know about.
     Warning { text: String },
-    /// The server connection dropped.
-    Disconnected,
-    /// The server connection is back.
-    Reconnected,
+    /// The connection to a server dropped. `server` names it as the
+    /// profile does: its host, with `:port` when the port is not the usual
+    /// one.
+    Disconnected {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
+    },
+    /// The connection to a server is back.
+    Reconnected {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
+    },
     /// A room this profile was in is gone.
     Closed { group: String },
     /// A command or the connection failed.
@@ -366,6 +374,22 @@ mod tests {
                 notice: false
             }),
             "{\"ev\":\"message\",\"group\":\"Demo\",\"from\":\"bo\",\"text\":\"hi\",\"at\":1700000000,\"seq\":5,\"notice\":false}\n"
+        );
+    }
+
+    #[test]
+    fn connection_events_name_the_server() {
+        assert_eq!(
+            line(&Out::Disconnected {
+                server: Some("chat.example.org".into())
+            }),
+            "{\"ev\":\"disconnected\",\"server\":\"chat.example.org\"}\n"
+        );
+        assert_eq!(
+            line(&Out::Reconnected {
+                server: Some("127.0.0.1:9000".into())
+            }),
+            "{\"ev\":\"reconnected\",\"server\":\"127.0.0.1:9000\"}\n"
         );
     }
 

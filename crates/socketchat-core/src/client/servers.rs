@@ -54,6 +54,16 @@ pub enum ServerState {
     NotYet,
 }
 
+/// One server a sync talks to, and whether this client holds a live
+/// connection to it right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerLink {
+    pub id: i64,
+    /// From [`server_text`].
+    pub text: String,
+    pub alive: bool,
+}
+
 /// One server, as `/servers` lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerView {
@@ -157,6 +167,20 @@ impl Client {
                     state,
                     new_rooms: new_rooms == Some(s.id),
                 }
+            })
+            .collect()
+    }
+
+    /// Every server a sync talks to, in the order it takes them, with
+    /// whether its connection is alive now.
+    pub fn links(&self) -> Vec<ServerLink> {
+        self.sync_list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| ServerLink {
+                id,
+                text: self.server_name(id),
+                alive: self.conns.get(&id).is_some_and(|c| c.is_alive()),
             })
             .collect()
     }

@@ -1,6 +1,6 @@
-//! Who is in each room, as the last sync left it, and whether the server
-//! connection is down: what the pipe compares against to say who came and
-//! went, and to say `disconnected` once per outage.
+//! Who is in each room, as the last sync left it, and which servers are
+//! down: what the pipe compares against to say who came and went, and to
+//! say `disconnected` once per outage.
 
 use std::collections::HashMap;
 
@@ -8,6 +8,7 @@ use socketchat_core::client::Client;
 use socketchat_core::sanitize::clean_name;
 use socketchat_proto::msg::{GroupId, Key};
 
+use super::links::Links;
 use super::protocol::Out;
 use crate::group_name;
 
@@ -19,11 +20,15 @@ struct Seen {
 }
 
 /// What the last sync left: who is in each room, so the next can say who
-/// came and who went, and whether the server connection is down, so that
-/// `disconnected` prints once per outage and not once per failed retry.
+/// came and who went; which servers are down, so that `disconnected`
+/// prints once per outage and not once per failed retry; and, after a
+/// sync that failed, when the next may start.
 pub(super) struct Roster {
     rooms: HashMap<GroupId, Vec<Seen>>,
-    pub(super) offline: bool,
+    pub(super) links: Links,
+    /// After a sync that failed, the next waits until then, so a sync that
+    /// keeps failing never spins.
+    pub(super) rest_until: Option<tokio::time::Instant>,
 }
 
 impl Roster {
@@ -56,36 +61,9 @@ impl Roster {
     pub(super) fn of(c: &Client) -> Roster {
         Roster {
             rooms: Roster::members(c),
-            offline: false,
+            links: Links::new(),
+            rest_until: None,
         }
-    }
-
-    /// Turns what the client reported into the connection events to print,
-    /// once per change. `synced` is whether a sync ran and ended without
-    /// error. A lost connection prints `disconnected` the first time; a sync
-    /// that then finds none lost prints `reconnected`. (The client says
-    /// `reconnected` only for a connection it still held, which a sync
-    /// that saw the loss has already dropped, so its word is not used.)
-    pub(super) fn link(&mut self, outs: Vec<Out>, synced: bool) -> Vec<Out> {
-        let lost = outs.iter().any(|o| matches!(o, Out::Disconnected));
-        let mut rest: Vec<Out> = outs
-            .into_iter()
-            .filter(|o| !matches!(o, Out::Disconnected | Out::Reconnected))
-            .collect();
-        if lost && !self.offline {
-            self.offline = true;
-            rest.insert(0, Out::Disconnected);
-        } else if !lost && synced && self.offline {
-            self.offline = false;
-            rest.insert(0, Out::Reconnected);
-        }
-        rest
-    }
-
-    /// Notes that a command found the server out of reach before any sync
-    /// did, and gives the `disconnected` to print, once per outage.
-    pub(super) fn went_offline(&mut self) -> Option<Out> {
-        (!std::mem::replace(&mut self.offline, true)).then_some(Out::Disconnected)
     }
 
     /// `joined` and `left` events for what changed since the last call. A

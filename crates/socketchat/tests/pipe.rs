@@ -11,11 +11,13 @@ mod common;
 use common::{bin, out, pass, restart_server, run, server, server_invite, stop_server, Server};
 
 /// A running `socketchat pipe`. Its stdout is read on a thread, so waiting
-/// for an event can time out.
+/// for an event can time out. Its stderr is kept, and printed if the test
+/// fails.
 struct PipeProc {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
+    stderr: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 impl PipeProc {
@@ -27,11 +29,22 @@ impl PipeProc {
             .env("SOCKETCHAT_NAME", home.file_name().unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
+        let errors = child.stderr.take().unwrap();
+        let stderr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let kept = stderr.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(errors).lines() {
+                let Ok(line) = line else { break };
+                let mut all = kept.lock().unwrap_or_else(|e| e.into_inner());
+                all.push_str(&line);
+                all.push('\n');
+            }
+        });
         let (tx, lines) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -45,6 +58,7 @@ impl PipeProc {
             child,
             stdin,
             lines,
+            stderr,
         }
     }
 
@@ -114,6 +128,12 @@ impl Drop for PipeProc {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let errors = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+            if !errors.is_empty() {
+                eprintln!("the pipe's stderr:\n{errors}");
+            }
+        }
     }
 }
 
@@ -546,6 +566,79 @@ fn pipe_sends_a_held_text_while_another_server_is_down() {
     p.exit(Duration::from_secs(5));
     let o = run(&ada, &["log", "--group", "Demo"]);
     assert!(out(&o).contains(&format!("bo: m{held}")), "{}", out(&o));
+}
+
+/// The port in a server invite link.
+fn port_of(link: &str) -> u16 {
+    link.trim_start_matches("socketchat://127.0.0.1:")
+        .split('/')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no port in {link}"))
+}
+
+/// A listener on `port` that takes connections and never answers, as a
+/// host that drops what it is sent would: each try to reach it waits out
+/// the client's full connect timeout (10 s).
+fn blackhole(port: u16) -> std::net::TcpListener {
+    for _ in 0..50 {
+        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return l;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("port {port} did not come free");
+}
+
+#[test]
+fn pipe_keeps_rooms_on_push_while_another_server_does_not_answer() {
+    // Demo is on server A. Bo also has a room of his own on server B,
+    // which stops and then takes connections without answering.
+    let (_a, _home, ada, bo) = demo_room();
+    let mut b = server();
+    let link = server_invite(&b);
+    let port = port_of(&link);
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&bo, &["new", "Solo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    // Commands are read after the first sync, which reaches both servers.
+    p.send(r#"{"op":"status","group":"Solo"}"#);
+    p.wait_for("status", SECS);
+    stop_server(&mut b);
+    let hole = blackhole(port);
+    let d = p.wait_for("disconnected", SECS);
+    let name = format!("127.0.0.1:{port}");
+    assert_eq!(d["server"], name.as_str(), "{d}");
+    // Three messages over about 15 s: a try to reach B, which takes 10 s,
+    // is under way for at least one of them.
+    for n in 1..=3 {
+        let text = format!("ping {n}");
+        let o = run(&ada, &["send", "--group", "Demo", &text]);
+        assert!(o.status.success(), "{}", out(&o));
+        let sent = Instant::now();
+        let end = sent + Duration::from_secs(3);
+        let m = loop {
+            let e = p.next_event(end.saturating_duration_since(Instant::now()));
+            assert_ne!(e["ev"], "reconnected", "B is still down: {e}");
+            if e["ev"] == "message" {
+                break e;
+            }
+        };
+        println!(
+            "{text} printed {:?} after Ada's send returned",
+            sent.elapsed()
+        );
+        assert_eq!(m["text"], text.as_str(), "{m}");
+        assert_eq!(m["group"], "Demo", "{m}");
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    drop(hole);
+    restart_server(&mut b);
+    let r = p.wait_for("reconnected", Duration::from_secs(15));
+    assert_eq!(r["server"], name.as_str(), "{r}");
 }
 
 /// Ada on a server with a room called Demo that only she is in.

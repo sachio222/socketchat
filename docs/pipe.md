@@ -76,12 +76,12 @@ Events that answer a command repeat its `id` when it had one.
 | `joined` | `group`, `name`, `verified` | A member appeared in a room. |
 | `left` | `group`, `name` | A member left a room. |
 | `warning` | `text` | Something you should know about, such as a failed write to your own log. |
-| `disconnected` | none | The server connection dropped. It prints once per outage. |
-| `reconnected` | none | The server connection is back. |
+| `disconnected` | `server` | The connection to a server dropped. `server` is its host, with `:port` when the port is not 7444. It prints once per outage of that server. |
+| `reconnected` | `server` | The connection to that server is back. |
 | `closed` | `group` | A room this profile was in is gone. |
 | `error` | `id`, `op`, `code`, `text` | A command or the connection failed. `id` and `op` are present when the command had them. |
 
-A `message` or `file` event prints once. After it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While the server cannot be reached, `pipe` keeps reading commands and looks again every second.
+A `message` or `file` event prints once. After it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While a server cannot be reached, `pipe` keeps reading commands, rooms on your other servers keep arriving at once, and `pipe` tries that server again every second without holding anything else up.
 
 ## Errors
 

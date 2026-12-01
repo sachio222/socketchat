@@ -6,6 +6,7 @@
 //! else, print as soon as the server pushes them.
 
 mod input;
+mod links;
 pub mod protocol;
 mod roster;
 
@@ -25,6 +26,7 @@ use socketchat_proto::msg::{FileId, GroupId};
 
 use crate::{group_by_name, group_name, Fail};
 use input::{split_lines, Input, MAX_LINE};
+use links::Links;
 use protocol::{parse, Command, ErrorCode, MemberStatus, Out};
 use roster::Roster;
 
@@ -32,9 +34,8 @@ use roster::Roster;
 /// ends the wait at once, so a quiet room costs nothing.
 const IDLE_PIPE: Duration = Duration::from_secs(60);
 
-/// How long the loop rests between tries while the server is out of reach.
-/// A command waits at most this long to be read.
-const OFFLINE_RETRY: Duration = Duration::from_secs(1);
+/// How long the loop rests after a sync that failed before it syncs again.
+const FAILED_SYNC_REST: Duration = Duration::from_secs(1);
 
 /// Prints one event as one line.
 fn emit(out: &Out) -> Result<(), Fail> {
@@ -86,8 +87,9 @@ fn outs(c: &Client, events: Vec<Event>) -> (Vec<Out>, Vec<(GroupId, u64)>) {
             Event::Warning(w) => outs.push(Out::Warning {
                 text: clean_text(&w),
             }),
-            Event::Disconnected => outs.push(Out::Disconnected),
-            Event::Reconnected => outs.push(Out::Reconnected),
+            // Each server's connection is read from the client after the
+            // sync (`Links::update`), which names the server.
+            Event::Disconnected | Event::Reconnected => {}
             // A closed room is followed by `Left`; say it once.
             Event::Closed { group, name, .. } => {
                 closed.push(group);
@@ -146,14 +148,12 @@ fn room_name(name: &str) -> String {
 /// marked read in the profile, as the chat screen marks what it shows: the
 /// program reading stdout is the reader. A message that could not be
 /// printed stays unread.
-fn print(
-    c: &mut Client,
-    roster: &mut Roster,
-    events: Vec<Event>,
-    synced: bool,
-) -> Result<(), Fail> {
+fn print(c: &mut Client, roster: &mut Roster, events: Vec<Event>) -> Result<(), Fail> {
+    for out in roster.links.update(c) {
+        emit(&out)?;
+    }
     let (outs, read) = outs(c, events);
-    for out in roster.link(outs, synced) {
+    for out in outs {
         emit(&out)?;
     }
     for (gid, seq) in read {
@@ -173,9 +173,9 @@ fn print(
 }
 
 /// Prints what the client has kept, then who came and went.
-fn announce(c: &mut Client, roster: &mut Roster, synced: bool) -> Result<(), Fail> {
+fn announce(c: &mut Client, roster: &mut Roster) -> Result<(), Fail> {
     let events = c.take_events();
-    print(c, roster, events, synced)
+    print(c, roster, events)
 }
 
 /// What a sync found that a waiting send cares about.
@@ -185,21 +185,25 @@ struct Pumped {
     ends: Vec<HeldEnd>,
 }
 
-/// Syncs and prints what came in. A failed sync is an `error` event, not
-/// the end: the connection may come back.
+/// Syncs the servers that are connected and prints what came in. A server
+/// that is down is left to its own try (`Links::retry`), so the sync never
+/// waits on it. A failed sync is an `error` event, not the end: the next
+/// waits `FAILED_SYNC_REST` and tries again.
 async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Result<Pumped, Fail> {
-    let synced = match c.sync().await {
-        Ok(()) => true,
+    let started = tokio::time::Instant::now();
+    let skip = Links::skip(c);
+    match c.sync_except(&skip).await {
+        Ok(()) => roster.rest_until = None,
         Err(e) => {
+            roster.rest_until = Some(started + FAILED_SYNC_REST);
             emit(&Out::error(
                 None,
                 None,
                 ErrorCode::Failed,
                 clean_text(&Fail::from(e).1),
             ))?;
-            false
         }
-    };
+    }
     let dropped = c.take_events();
     let ends = dropped
         .iter()
@@ -208,8 +212,20 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
             _ => None,
         })
         .collect();
-    print(c, roster, dropped, synced)?;
+    print(c, roster, dropped)?;
     Ok(Pumped { ends })
+}
+
+/// Waits for a push, a held text falling due, or `max`. After a sync that
+/// failed it waits out the rest instead, so a sync that keeps failing runs
+/// at most once a second.
+async fn rest(c: &mut Client, until: Option<tokio::time::Instant>, max: Duration) {
+    match until {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => {
+            c.wait(max).await;
+        }
+    }
 }
 
 /// An `error` event for a command, from the sentence the CLI would print.
@@ -217,11 +233,11 @@ fn failed(id: Option<String>, op: &str, code: ErrorCode, text: &str) -> Out {
     Out::error(id, Some(op), code, clean_text(text))
 }
 
-/// A command that finds the connection gone says so, as the next sync
-/// would, so the loop does not wait a minute for a push.
-fn note_lost(roster: &mut Roster, e: &CoreError) -> Result<(), Fail> {
+/// A command that finds a connection gone says so before its answer, as
+/// the next sync would, so the loop does not wait a minute for a push.
+fn note_lost(c: &Client, roster: &mut Roster, e: &CoreError) -> Result<(), Fail> {
     if connection_lost(e) {
-        if let Some(out) = roster.went_offline() {
+        for out in roster.links.update(c) {
             emit(&out)?;
         }
     }
@@ -232,13 +248,14 @@ fn note_lost(roster: &mut Roster, e: &CoreError) -> Result<(), Fail> {
 /// for a request that went out and whose answer never came; a refusal from
 /// the server is `not-allowed`.
 fn command_failed(
+    c: &Client,
     roster: &mut Roster,
     id: Option<String>,
     op: &str,
     e: CoreError,
     unknown: &str,
 ) -> Result<Out, Fail> {
-    note_lost(roster, &e)?;
+    note_lost(c, roster, &e)?;
     if post_outcome_unknown(&e) {
         return Ok(failed(id, op, ErrorCode::OutcomeUnknown, unknown));
     }
@@ -308,7 +325,7 @@ async fn send(
         Ok(SendOutcome::Held { .. }) => {
             let mut end = None;
             while c.held(gid) > 0 {
-                c.wait(IDLE_PIPE).await;
+                rest(c, roster.rest_until, IDLE_PIPE).await;
                 let seen = pump(c, roster, Some(gid)).await?;
                 if let Some(last) = seen.ends.last() {
                     end = Some(last.clone());
@@ -341,7 +358,7 @@ async fn send(
             })
         }
         Err(e) => {
-            note_lost(roster, &e)?;
+            note_lost(c, roster, &e)?;
             if post_outcome_unknown(&e) {
                 return Ok(outcome_unknown(id));
             }
@@ -393,7 +410,7 @@ async fn invite(
             ErrorCode::NotAllowed,
             &Fail::from(e).1,
         )),
-        Err(e) => command_failed(roster, id, "invite", e, INVITE_UNKNOWN),
+        Err(e) => command_failed(c, roster, id, "invite", e, INVITE_UNKNOWN),
     }
 }
 
@@ -479,6 +496,7 @@ async fn remove(
             member: name,
         }),
         Err(e) => command_failed(
+            c,
             roster,
             id,
             "remove",
@@ -529,7 +547,7 @@ async fn send_file(
             ErrorCode::FileTooLarge,
             &Fail::from(e).1,
         )),
-        Err(e) => command_failed(roster, id, "send_file", e, SEND_FILE_UNKNOWN),
+        Err(e) => command_failed(c, roster, id, "send_file", e, SEND_FILE_UNKNOWN),
     }
 }
 
@@ -576,7 +594,7 @@ async fn save(
             path,
         }),
         Err(e) => {
-            note_lost(roster, &e)?;
+            note_lost(c, roster, &e)?;
             Ok(failed(id, "save", ErrorCode::Failed, &Fail::from(e).1))
         }
     }
@@ -636,7 +654,7 @@ async fn answer(c: &mut Client, roster: &mut Roster, input: Input) -> Result<Flo
     emit(&out)?;
     // Whatever the command left behind, and anything that came in meanwhile,
     // goes out now, not after the next wait.
-    announce(c, roster, false)?;
+    announce(c, roster)?;
     Ok(Flow::Go)
 }
 
@@ -657,10 +675,11 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
     });
     // The first sync connects, and picks up what came while nobody listened.
     // Who is in each room at this point is not news.
+    let started = tokio::time::Instant::now();
     let first = c.sync().await;
-    let synced = first.is_ok();
     let mut roster = Roster::of(&c);
     if let Err(e) = first {
+        roster.rest_until = Some(started + FAILED_SYNC_REST);
         emit(&Out::error(
             None,
             None,
@@ -668,11 +687,12 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
             clean_text(&Fail::from(e).1),
         ))?;
     }
-    announce(&mut c, &mut roster, synced)?;
+    announce(&mut c, &mut roster)?;
     loop {
-        // With the server out of reach there is no push to wait for, and a
-        // held text is always due: look again every second, never faster.
-        let offline = roster.offline;
+        // A server that is down is tried again apart from the loop, so the
+        // rooms on the others stay on push meanwhile.
+        roster.links.retry(&c);
+        let until = roster.rest_until;
         tokio::select! {
             input = lines.recv() => {
                 let Some(input) = input else { return Ok(()) };
@@ -680,13 +700,16 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
                     return Ok(());
                 }
             }
-            _ = async {
-                if offline {
-                    tokio::time::sleep(OFFLINE_RETRY).await;
+            tried = roster.links.next() => {
+                // A server that answered is synced at once: what came while
+                // it was down prints now, and so does `reconnected`.
+                if c.adopt(tried).await.is_ok() {
+                    pump(&mut c, &mut roster, None).await?;
                 } else {
-                    c.wait(IDLE_PIPE).await;
+                    announce(&mut c, &mut roster)?;
                 }
-            } => {
+            }
+            _ = rest(&mut c, until, IDLE_PIPE) => {
                 pump(&mut c, &mut roster, None).await?;
             }
         }
@@ -700,6 +723,50 @@ mod tests {
     #[test]
     fn idle_wait_lets_a_quiet_room_rest() {
         assert!(IDLE_PIPE >= Duration::from_secs(60));
+    }
+
+    /// A sync that fails for a reason other than the connection, every
+    /// time, runs at most once a second, even with a held text past due,
+    /// which ends every wait at once: the loop never spins on it. Each
+    /// failure prints one `error` line on this test's stdout.
+    #[tokio::test]
+    async fn a_sync_that_keeps_failing_runs_at_most_once_a_second() {
+        let data = tempfile::tempdir().unwrap();
+        socketchat_server::init(data.path(), "127.0.0.1").unwrap();
+        let mut cfg = socketchat_server::Config::load(data.path()).unwrap();
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.rate_burst_messages = 1;
+        cfg.rate_seconds_per_message = 1;
+        let server = socketchat_server::Server::start(cfg.clone()).await.unwrap();
+        cfg.listen = server.addr;
+        cfg.save().unwrap();
+        let link = socketchat_server::make_server_invite(data.path()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut c = Client::create_profile(home.path(), "a test passphrase", "Ada")
+            .await
+            .unwrap();
+        c.join(&link).await.unwrap();
+        let g = c.create_group("Demo").await.unwrap();
+        // An admin gets ten times a member's pace: a burst of ten.
+        let mut held = false;
+        for n in 0..30 {
+            if let SendOutcome::Held { .. } = c.send_text(g, &format!("m{n}")).await.unwrap() {
+                held = true;
+                break;
+            }
+        }
+        assert!(held, "the server never held a text");
+        c.test_fail_rounds_on(g);
+        let mut roster = Roster::of(&c);
+        let started = std::time::Instant::now();
+        let mut syncs = 0;
+        while started.elapsed() < Duration::from_secs(3) {
+            assert!(pump(&mut c, &mut roster, None).await.is_ok());
+            syncs += 1;
+            rest(&mut c, roster.rest_until, IDLE_PIPE).await;
+        }
+        assert!((3..=4).contains(&syncs), "{syncs} syncs in 3 s");
+        server.shutdown();
     }
 
     #[test]

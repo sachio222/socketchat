@@ -28,7 +28,7 @@ use crate::settings::{
     every, room_settings, settings_in, RoomSettings, WhoCanInvite, WhoCanSetTopic, MAX_SLOW_SECS,
 };
 use crate::store::{
-    Closing, GroupRow, MemberRow, MessageRow, PendingJoin, Profile, Store, StoredVoucher,
+    Closing, GroupRow, MemberRow, MessageRow, PendingJoin, Profile, ServerRow, Store, StoredVoucher,
 };
 use crate::suite::{
     admins_from, capabilities, group_context_extensions, group_create_config, group_join_config,
@@ -41,7 +41,7 @@ mod add;
 mod servers;
 mod status;
 pub use add::{invite_line, InviteSent, RoomInvite, ADD_OFFER_WAIT_SECS, ADD_QUIET_SECS};
-pub use servers::{server_text, ServerState, ServerView};
+pub use servers::{server_text, ServerLink, ServerState, ServerView};
 pub use status::{suite_text, Link, RoomStatus, ServerStatus, StatusView};
 
 /// Kinds of stored message line.
@@ -370,6 +370,20 @@ pub struct RoomDetails {
     /// Whether the room's suite has post-quantum key exchange for messages
     /// and files (see [`crate::suite::post_quantum`]).
     pub post_quantum: bool,
+}
+
+/// What a [`Client::dial`] found: a connection to hand to
+/// [`Client::adopt`], or why there is none.
+pub struct Dialed {
+    server_id: i64,
+    conn: Result<Conn, NetError>,
+}
+
+impl Dialed {
+    /// The server that was dialled.
+    pub fn server_id(&self) -> i64 {
+        self.server_id
+    }
 }
 
 /// What became of a text sent with [`Client::send_text`].
@@ -726,6 +740,9 @@ struct Hooks {
     announce_version: Option<String>,
     /// The next purge of an ended room's history fails.
     fail_purge: bool,
+    /// Servers, named by a room on each, whose every sync round fails for
+    /// a reason other than the connection.
+    fail_rounds: HashSet<GroupId>,
     /// The next `leave` treats the room as having one member.
     alone_leave: bool,
     /// KeyPackages and refreshed keys carry the capabilities of an app up
@@ -1260,55 +1277,99 @@ impl Client {
     async fn conn(&mut self, server_id: i64) -> Result<&mut Conn, CoreError> {
         let alive = self.conns.get(&server_id).is_some_and(|c| c.is_alive());
         if !alive {
-            // Entries the old connection already received stay readable.
-            self.drain_pushes(server_id);
-            let had = self.conns.remove(&server_id).is_some();
-            let row = self
-                .store
-                .servers()?
-                .into_iter()
-                .find(|s| s.id == server_id)
-                .ok_or_else(|| CoreError::Other("unknown server".into()))?;
-            let c = match Conn::connect_upto(&row.host, row.port, row.cert_fpr, self.protocol_cap())
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => return Err(self.connect_failed(&row, e)),
-            };
-            // An account the server no longer knows (it was set up again)
-            // must not stop the connection: a new server invite replaces it.
-            if let Some(a) = &row.account {
-                if let Err(e) = c.prove(a).await {
-                    if !matches!(e, NetError::Refused(_)) {
-                        return Err(self.connect_failed(&row, e));
-                    }
-                }
-            }
-            for g in self
-                .groups
-                .values()
-                .filter(|g| g.row.server_id == server_id)
-            {
-                if let Err(e) = c.prove(&g.row.key).await {
-                    if !matches!(e, NetError::Refused(_)) {
-                        return Err(self.connect_failed(&row, e));
-                    }
-                }
-            }
-            for p in self.store.pending_joins()? {
-                if p.server_id == server_id {
-                    let _ = c.prove(&p.key).await;
-                }
-            }
-            self.conns.insert(server_id, c);
-            self.last_error.remove(&server_id);
-            let now = self.now();
-            self.connected_at.insert(server_id, now);
-            if had {
-                self.emit(Event::Reconnected);
-            }
+            let row = self.server_row(server_id)?;
+            let c =
+                Conn::connect_upto(&row.host, row.port, row.cert_fpr, self.protocol_cap()).await;
+            self.take_conn(&row, c).await?;
         }
         Ok(self.conns.get_mut(&server_id).expect("inserted above"))
+    }
+
+    /// The profile's record of server `server_id`.
+    fn server_row(&self, server_id: i64) -> Result<ServerRow, CoreError> {
+        self.store
+            .servers()?
+            .into_iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| CoreError::Other("unknown server".into()))
+    }
+
+    /// Puts a new connection to `row` in place of the old one, signed in
+    /// with every key this client uses there, or says why it failed.
+    async fn take_conn(
+        &mut self,
+        row: &ServerRow,
+        c: Result<Conn, NetError>,
+    ) -> Result<(), CoreError> {
+        let server_id = row.id;
+        // Entries the old connection already received stay readable.
+        self.drain_pushes(server_id);
+        let had = self.conns.remove(&server_id).is_some();
+        let c = match c {
+            Ok(c) => c,
+            Err(e) => return Err(self.connect_failed(row, e)),
+        };
+        // An account the server no longer knows (it was set up again)
+        // must not stop the connection: a new server invite replaces it.
+        if let Some(a) = &row.account {
+            if let Err(e) = c.prove(a).await {
+                if !matches!(e, NetError::Refused(_)) {
+                    return Err(self.connect_failed(row, e));
+                }
+            }
+        }
+        for g in self
+            .groups
+            .values()
+            .filter(|g| g.row.server_id == server_id)
+        {
+            if let Err(e) = c.prove(&g.row.key).await {
+                if !matches!(e, NetError::Refused(_)) {
+                    return Err(self.connect_failed(row, e));
+                }
+            }
+        }
+        for p in self.store.pending_joins()? {
+            if p.server_id == server_id {
+                let _ = c.prove(&p.key).await;
+            }
+        }
+        self.conns.insert(server_id, c);
+        self.last_error.remove(&server_id);
+        let now = self.now();
+        self.connected_at.insert(server_id, now);
+        if had {
+            self.emit(Event::Reconnected);
+        }
+        Ok(())
+    }
+
+    /// A connection attempt to server `server_id` that runs apart from this
+    /// client, so its caller can go on serving the other servers while a
+    /// server that drops packets takes its full timeout. Hand what it gives
+    /// to [`Client::adopt`]. `None` for a server this profile does not know.
+    pub fn dial(
+        &self,
+        server_id: i64,
+    ) -> Option<impl std::future::Future<Output = Dialed> + Send + 'static> {
+        let row = self.server_row(server_id).ok()?;
+        let cap = self.protocol_cap();
+        Some(async move {
+            let conn = Conn::connect_upto(&row.host, row.port, row.cert_fpr, cap).await;
+            Dialed { server_id, conn }
+        })
+    }
+
+    /// Takes the connection a [`Client::dial`] made and signs in on it, or
+    /// records why it failed, as the server's state in
+    /// [`Client::servers`]. A server already connected again meanwhile keeps
+    /// its connection, and the new one is dropped.
+    pub async fn adopt(&mut self, d: Dialed) -> Result<(), CoreError> {
+        if self.conns.get(&d.server_id).is_some_and(|c| c.is_alive()) {
+            return Ok(());
+        }
+        let row = self.server_row(d.server_id)?;
+        self.take_conn(&row, d.conn).await
     }
 
     async fn request(&mut self, server_id: i64, req: Request) -> Result<Response, CoreError> {
@@ -2594,8 +2655,17 @@ impl Client {
     /// Fetches and applies everything new from every server. A dropped
     /// connection shows as [`Event::Disconnected`] and the next sync
     /// reconnects; a problem with one group or one request shows as a
-    /// warning and the others carry on.
+    /// warning and the others carry on. A server whose round fails for
+    /// another reason does not stop the rest: every server has its round,
+    /// and the first such error comes back at the end.
     pub async fn sync(&mut self) -> Result<(), CoreError> {
+        self.sync_except(&[]).await
+    }
+
+    /// The servers a sync talks to, in the order it takes them: those of
+    /// the rooms this client is in, of the joins waiting, and of its
+    /// accounts.
+    pub(crate) fn sync_list(&self) -> Result<Vec<i64>, CoreError> {
         let mut servers: Vec<i64> = self.groups.values().map(|g| g.row.server_id).collect();
         servers.extend(self.store.pending_joins()?.iter().map(|p| p.server_id));
         servers.extend(
@@ -2607,22 +2677,46 @@ impl Client {
         );
         servers.sort_unstable();
         servers.dedup();
-        for server_id in servers {
+        Ok(servers)
+    }
+
+    /// [`Client::sync`], leaving out the servers in `skip`, so a caller that
+    /// reconnects to them some other way (see [`Client::dial`]) never waits
+    /// here for a server that does not answer. A skipped server's dead
+    /// connection is let go, its pushes kept, so [`Client::wait`] does not
+    /// wake for it again.
+    pub async fn sync_except(&mut self, skip: &[i64]) -> Result<(), CoreError> {
+        let mut first = None;
+        for server_id in self.sync_list()? {
+            if skip.contains(&server_id) {
+                if self.conns.get(&server_id).is_some_and(|c| !c.is_alive()) {
+                    self.drain_pushes(server_id);
+                    self.conns.remove(&server_id);
+                }
+                continue;
+            }
             let r = self.sync_server(server_id).await;
             self.report_joins();
-            if let Err(e) = r {
-                if !connection_lost(&e) {
-                    return Err(e);
+            match r {
+                Ok(()) => {}
+                Err(e) if connection_lost(&e) => {
+                    self.conns.remove(&server_id);
+                    self.note_lost(server_id, &e);
+                    // A server that turned the connection away says why.
+                    if let CoreError::Net(NetError::Busy(_)) = &e {
+                        let server = self.server_name(server_id);
+                        self.emit(Event::Warning(format!("{server}: {e}")));
+                    }
+                    self.emit(Event::Disconnected);
                 }
-                self.conns.remove(&server_id);
-                self.note_lost(server_id, &e);
-                // A server that turned the connection away says why.
-                if let CoreError::Net(NetError::Busy(_)) = &e {
-                    let server = self.server_name(server_id);
-                    self.emit(Event::Warning(format!("{server}: {e}")));
+                // The other servers still have their round.
+                Err(e) => {
+                    first.get_or_insert(e);
                 }
-                self.emit(Event::Disconnected);
             }
+        }
+        if let Some(e) = first {
+            return Err(e);
         }
         // Requests to add someone can span two servers: they move on once
         // every server had its turn.
@@ -2655,6 +2749,16 @@ impl Client {
     }
 
     async fn sync_server(&mut self, server_id: i64) -> Result<(), CoreError> {
+        #[cfg(feature = "test-hooks")]
+        if self.hooks.fail_rounds.iter().any(|g| {
+            self.groups
+                .get(g)
+                .is_some_and(|l| l.row.server_id == server_id)
+        }) {
+            return Err(CoreError::Other(
+                "this server's round was broken for a test".into(),
+            ));
+        }
         // Commits that timed out before this round stay staged through it;
         // the round after this one drops them if the log still ends without.
         let graced: Vec<GroupId> = self
@@ -6360,6 +6464,12 @@ impl Client {
     /// Makes the next room `purge_read` deletes fail.
     pub fn test_fail_next_purge(&mut self) {
         self.hooks.fail_purge = true;
+    }
+
+    /// Makes every sync round on the server room `gid` is on fail, for a
+    /// reason other than the connection.
+    pub fn test_fail_rounds_on(&mut self, gid: GroupId) {
+        self.hooks.fail_rounds.insert(gid);
     }
 
     /// Does only the first step of ending a room, as an app that stopped
