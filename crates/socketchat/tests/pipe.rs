@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-use common::{bin, out, pass, run, server, server_invite, Server};
+use common::{bin, out, pass, restart_server, run, server, server_invite, stop_server, Server};
 
 /// A running `socketchat pipe`. Its stdout is read on a thread, so waiting
 /// for an event can time out.
@@ -339,8 +339,7 @@ fn pipe_does_not_spin_when_a_held_text_waits_and_the_server_is_gone() {
         }
     }
     let held = held.expect("the room never held a text");
-    let _ = s.child.kill();
-    let _ = s.child.wait();
+    stop_server(&mut s);
     let e = p.wait_for("error", SECS);
     assert_eq!(e["id"], held.as_str(), "{e}");
     assert!(e["text"].as_str().unwrap().contains("connection"), "{e}");
@@ -357,4 +356,90 @@ fn pipe_does_not_spin_when_a_held_text_waits_and_the_server_is_gone() {
     assert!(disconnects <= 1, "{disconnects} disconnected events");
     p.send(r#"{"op":"quit"}"#);
     assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
+}
+
+/// Reads events for `secs` seconds and counts those named `ev`.
+fn count_for(p: &mut PipeProc, ev: &str, secs: u64) -> usize {
+    let end = Instant::now() + Duration::from_secs(secs);
+    let mut n = 0;
+    while Instant::now() < end {
+        if let Ok(line) = p.lines.recv_timeout(Duration::from_millis(100)) {
+            if line.contains(&format!("\"ev\":\"{ev}\"")) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn pipe_reports_each_outage_once_and_delivers_at_once_after_recovery() {
+    let (mut s, _home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    stop_server(&mut s);
+    p.wait_for("disconnected", SECS);
+    assert_eq!(count_for(&mut p, "disconnected", 3), 0, "repeated");
+    restart_server(&mut s);
+    p.wait_for("reconnected", SECS);
+    let o = run(&bo, &["send", "--group", "Demo", "after the outage"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let back = Instant::now();
+    let m = p.wait_for("message", Duration::from_secs(3));
+    println!(
+        "message arrived {:?} after the server came back",
+        back.elapsed()
+    );
+    assert_eq!(m["text"], "after the outage", "{m}");
+    // A second outage is reported too.
+    stop_server(&mut s);
+    p.wait_for("disconnected", SECS);
+}
+
+#[test]
+fn pipe_never_posts_a_text_it_answered_failed() {
+    let s = common::server_with_config(|c| {
+        c.lines()
+            .map(|l| match l.split('=').next().map(str::trim) {
+                Some("rate_burst_messages") => "rate_burst_messages = 2".to_string(),
+                Some("rate_seconds_per_message") => "rate_seconds_per_message = 5".to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let (mut s, _home, ada, bo) = demo_room_on(s);
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    let mut held = None;
+    for n in 1..=10 {
+        p.send(&format!(
+            r#"{{"op":"send","id":"{n}","group":"demo","text":"m{n}"}}"#
+        ));
+        match p.lines.recv_timeout(Duration::from_millis(1500)) {
+            Ok(line) => assert!(line.contains("\"sent\""), "{line}"),
+            Err(_) => {
+                held = Some(n);
+                break;
+            }
+        }
+    }
+    let held = held.expect("the room never held a text");
+    stop_server(&mut s);
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["code"], "failed", "{e}");
+    restart_server(&mut s);
+    p.wait_for("reconnected", SECS);
+    // Long enough for the room's pace to allow the text, if it were kept.
+    std::thread::sleep(Duration::from_secs(8));
+    // A text sent after the outage shows the log is readable, and that the
+    // held one is not in it.
+    p.send(r#"{"op":"quit"}"#);
+    p.exit(Duration::from_secs(5));
+    let o = run(&bo, &["send", "--group", "Demo", "control"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&ada, &["log", "--group", "Demo"]);
+    let log = out(&o);
+    assert!(log.contains("bo: control"), "{log}");
+    assert!(!log.contains(&format!("m{held}")), "{log}");
 }

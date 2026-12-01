@@ -332,6 +332,31 @@ async fn messages_past_the_limit_wait_and_go_in_order() {
     assert!(warnings(&drain(&mut b).await).is_empty());
 }
 
+/// A held text that is dropped never goes, however long the room waits.
+#[tokio::test]
+async fn a_dropped_held_text_is_never_sent() {
+    let (s, g, mut a, mut b) = tight_pair().await;
+    assert!(matches!(
+        b.send_text(g, "one").await.unwrap(),
+        SendOutcome::Held { .. }
+    ));
+    assert!(matches!(
+        b.send_text(g, "two").await.unwrap(),
+        SendOutcome::Held { .. }
+    ));
+    assert_eq!(b.drop_held(g), 2);
+    assert_eq!(b.held(g), 0);
+    assert_eq!(b.drop_held(g), 0);
+    for _ in 0..4 {
+        s.handle.advance_clock(5);
+        b.advance_clock(5);
+        b.sync().await.unwrap();
+    }
+    a.sync().await.unwrap();
+    assert!(texts(&a, g).is_empty(), "{:?}", texts(&a, g));
+    assert!(texts(&b, g).is_empty());
+}
+
 /// A message typed while others wait goes behind them, never ahead.
 #[tokio::test]
 async fn a_new_message_waits_behind_held_ones() {

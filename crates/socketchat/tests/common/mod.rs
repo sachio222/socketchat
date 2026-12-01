@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
 
 /// The main-thread stack Windows gives a program, in KiB. macOS and Linux
 /// give 8 MiB, so a command that needs more than this would pass there and
@@ -143,4 +144,36 @@ pub fn server_invite(s: &Server) -> String {
         .unwrap();
     assert!(o.status.success(), "{}", out(&o));
     String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// Stops a server, as a crash would.
+pub fn stop_server(s: &mut Server) {
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+}
+
+/// Starts a stopped server again on the same address, with the data it had,
+/// so clients find the same certificate and accounts.
+pub fn restart_server(s: &mut Server) {
+    let d = s.dir.path().to_str().unwrap().to_string();
+    // The port can take a moment to come free.
+    for _ in 0..50 {
+        let mut child = bin()
+            .args(["server", "run", "--data-dir", &d])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut first = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        if first.contains("listening") {
+            s.child = child;
+            return;
+        }
+        let _ = child.wait();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the server did not start again");
 }

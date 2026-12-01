@@ -146,16 +146,26 @@ impl Roster {
         }
     }
 
-    /// Drops a `disconnected` while already offline and a `reconnected`
-    /// while not.
-    fn link(&mut self, outs: Vec<Out>) -> Vec<Out> {
-        outs.into_iter()
-            .filter(|o| match o {
-                Out::Disconnected => !std::mem::replace(&mut self.offline, true),
-                Out::Reconnected => std::mem::replace(&mut self.offline, false),
-                _ => true,
-            })
-            .collect()
+    /// Turns what the client reported into the connection events to print,
+    /// once per change. `synced` is whether a sync ran and ended without
+    /// error. A lost connection prints `disconnected` the first time; a sync
+    /// that then finds none lost prints `reconnected`. (The client says
+    /// `reconnected` only for a connection it still held, which a sync
+    /// that saw the loss has already dropped, so its word is not used.)
+    fn link(&mut self, outs: Vec<Out>, synced: bool) -> Vec<Out> {
+        let lost = outs.iter().any(|o| matches!(o, Out::Disconnected));
+        let mut rest: Vec<Out> = outs
+            .into_iter()
+            .filter(|o| !matches!(o, Out::Disconnected | Out::Reconnected))
+            .collect();
+        if lost && !self.offline {
+            self.offline = true;
+            rest.insert(0, Out::Disconnected);
+        } else if !lost && synced && self.offline {
+            self.offline = false;
+            rest.insert(0, Out::Reconnected);
+        }
+        rest
     }
 
     /// `joined` and `left` events for what changed since the last call. A
@@ -240,9 +250,9 @@ fn room_name(name: &str) -> String {
 }
 
 /// Prints what the client has kept, then who came and went.
-fn announce(c: &mut Client, roster: &mut Roster) -> Result<(), Fail> {
+fn announce(c: &mut Client, roster: &mut Roster, synced: bool) -> Result<(), Fail> {
     let events = c.take_events();
-    for out in roster.link(outs(c, events)) {
+    for out in roster.link(outs(c, events), synced) {
         emit(&out)?;
     }
     for out in roster.update(c) {
@@ -262,14 +272,18 @@ struct Pumped {
 /// Syncs and prints what came in. A failed sync is an `error` event, not
 /// the end: the connection may come back.
 async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Result<Pumped, Fail> {
-    if let Err(e) = c.sync().await {
-        emit(&Out::error(
-            None,
-            None,
-            ErrorCode::Failed,
-            clean_text(&Fail::from(e).1),
-        ))?;
-    }
+    let synced = match c.sync().await {
+        Ok(()) => true,
+        Err(e) => {
+            emit(&Out::error(
+                None,
+                None,
+                ErrorCode::Failed,
+                clean_text(&Fail::from(e).1),
+            ))?;
+            false
+        }
+    };
     let dropped = c.take_events();
     let not_sent = watch.is_some_and(|g| {
         dropped
@@ -277,7 +291,7 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
             .any(|e| matches!(e, Event::NotSent { group, .. } if *group == g))
     });
     let disconnected = dropped.iter().any(|e| matches!(e, Event::Disconnected));
-    for out in roster.link(outs(c, dropped)) {
+    for out in roster.link(outs(c, dropped), synced) {
         emit(&out)?;
     }
     for out in roster.update(c) {
@@ -322,6 +336,7 @@ async fn send(
                 c.wait(IDLE_PIPE).await;
                 let seen = pump(c, roster, Some(gid)).await?;
                 if seen.not_sent {
+                    c.drop_held(gid);
                     return Ok(failed(
                         id,
                         "send",
@@ -332,6 +347,8 @@ async fn send(
                 // A lost connection leaves no connection to ask, so
                 // `connected` stays true; the lost event is the sign.
                 if seen.disconnected || !c.connected() {
+                    // `failed` must mean it was not sent, also later.
+                    c.drop_held(gid);
                     return Ok(failed(
                         id,
                         "send",
@@ -405,7 +422,7 @@ async fn answer(c: &mut Client, roster: &mut Roster, input: Input) -> Result<Flo
     emit(&out)?;
     // Whatever the command left behind, and anything that came in meanwhile,
     // goes out now, not after the next wait.
-    announce(c, roster)?;
+    announce(c, roster, false)?;
     Ok(Flow::Go)
 }
 
@@ -427,6 +444,7 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
     // The first sync connects, and picks up what came while nobody listened.
     // Who is in each room at this point is not news.
     let first = c.sync().await;
+    let synced = first.is_ok();
     let mut roster = Roster::of(&c);
     if let Err(e) = first {
         emit(&Out::error(
@@ -436,8 +454,11 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
             clean_text(&Fail::from(e).1),
         ))?;
     }
-    announce(&mut c, &mut roster)?;
+    announce(&mut c, &mut roster, synced)?;
     loop {
+        // With the server out of reach there is no push to wait for, and a
+        // held text is always due: look again every second, never faster.
+        let offline = roster.offline;
         tokio::select! {
             input = lines.recv() => {
                 let Some(input) = input else { return Ok(()) };
@@ -445,13 +466,14 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
                     return Ok(());
                 }
             }
-            _ = c.wait(IDLE_PIPE) => {
-                pump(&mut c, &mut roster, None).await?;
-                // With the server out of reach, a held text is always due
-                // and the wait returns at once: pause between tries.
-                if roster.offline {
+            _ = async {
+                if offline {
                     tokio::time::sleep(OFFLINE_RETRY).await;
+                } else {
+                    c.wait(IDLE_PIPE).await;
                 }
+            } => {
+                pump(&mut c, &mut roster, None).await?;
             }
         }
     }

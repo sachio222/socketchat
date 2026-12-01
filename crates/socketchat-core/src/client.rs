@@ -4435,6 +4435,15 @@ impl Client {
         self.held.iter().filter(|h| h.gid == gid).count()
     }
 
+    /// Forgets the texts waiting in a room, so they are never sent. Returns
+    /// how many were dropped. For a caller that told the person a held text
+    /// was not sent.
+    pub fn drop_held(&mut self, gid: GroupId) -> usize {
+        let before = self.held.len();
+        self.held.retain(|h| h.gid != gid);
+        before - self.held.len()
+    }
+
     /// Texts waiting in every room.
     pub fn held_total(&self) -> usize {
         self.held.len()

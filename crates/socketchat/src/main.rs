@@ -685,12 +685,15 @@ async fn profile_command(c: &mut Client, cmd: Cmd) -> Result<(), Fail> {
                         .iter()
                         .any(|e| matches!(e, Event::NotSent { group, .. } if *group == gid));
                     if not_sent {
+                        c.drop_held(gid);
                         return Err(Fail(
                             1,
                             "Not sent, because the people in this room changed while it waited. Send it again if you still want to.".into(),
                         ));
                     }
                     if !c.connected() {
+                        // "Not sent" must stay true if the server comes back.
+                        c.drop_held(gid);
                         report_warnings(c);
                         return Err(Fail(
                             1,
