@@ -1,7 +1,14 @@
 ---
 title: "What the server sees"
-description: "The server passes sealed messages along. What it can and cannot see, in plain words."
-keywords: ["privacy", "metadata", "server", "end-to-end encryption", "what the server sees", "padding", "update check"]
+description: "A Socketchat server cannot read message text, files, names or keys. Room rosters, send times, IP addresses and padded message sizes stay visible to it."
+keywords:
+  - "privacy"
+  - "metadata"
+  - "server"
+  - "end-to-end encryption"
+  - "what the server sees"
+  - "padding"
+  - "update check"
 ---
 
 The server can never read your messages, but it can see room rosters, when a message is sent, and can read IP addresses of users. It cannot see what was written or sent. It keeps all messages private, but does not make you anonymous.

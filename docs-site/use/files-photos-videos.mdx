@@ -1,7 +1,16 @@
 ---
 title: "Files, photos and videos"
-description: "Send any file to a room. Photos lose their hidden location and device data before they leave."
-keywords: ["send file", "photos", "videos", "EXIF", "location data", "/save", "/send", "drop a file", "drag and drop"]
+description: "Send any file, photo or video to a Socketchat room with /send or by dropping it on the chat window. Each file gets its own key, and photos lose location data."
+keywords:
+  - "send file"
+  - "photos"
+  - "videos"
+  - "EXIF"
+  - "location data"
+  - "/save"
+  - "/send"
+  - "drop a file"
+  - "drag and drop"
 ---
 
 Socketchat sends any file to a room, and only the people in that room can open it. Your app locks each file with a new key made for that file alone, uploads it to the server in small locked pieces, and tells the room the key inside an encrypted message. The server holds only the locked pieces.
