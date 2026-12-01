@@ -42,7 +42,7 @@ mod servers;
 mod status;
 pub use add::{invite_line, InviteSent, RoomInvite, ADD_OFFER_WAIT_SECS, ADD_QUIET_SECS};
 pub use servers::{server_text, ServerState, ServerView};
-pub use status::{Link, RoomStatus, ServerStatus, StatusView};
+pub use status::{suite_text, Link, RoomStatus, ServerStatus, StatusView};
 
 /// Kinds of stored message line.
 pub mod kind {
@@ -227,6 +227,10 @@ pub struct MemberView {
     /// this person has not verified them. It clears once they do, or the
     /// member leaves.
     pub changed_key: bool,
+    /// Whether the member's profile has arrived: their identity and the
+    /// name they chose. Until it does, `name` is "someone (…)" and
+    /// `verified` is false, whoever invited them.
+    pub introduced: bool,
 }
 
 /// Where a room's join check stands, for the line that says the room is
@@ -4326,6 +4330,7 @@ impl Client {
                     admin: admins.contains(&key),
                     me: key == mine,
                     app_version: row.as_ref().and_then(|r| r.app_version.clone()),
+                    introduced: row.as_ref().is_some_and(|r| r.identity.is_some()),
                     changed_key: key != mine
                         && row
                             .as_ref()

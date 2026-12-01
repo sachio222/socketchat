@@ -280,3 +280,35 @@ async fn a_routine_key_refresh_stays_silent() {
     assert!(bo.verified && !bo.changed_key, "{bo:?}");
     assert!(a.members(g).iter().all(|x| !x.changed_key));
 }
+
+#[tokio::test]
+async fn a_member_is_introduced_once_their_profile_arrives() {
+    let s = TestServer::start().await;
+    let mut a = TestClient::new(&s, "Ada").await;
+    let g = a.create_group("Room").await.unwrap();
+    let mut b = TestClient::new(&s, "Bo").await;
+    b.join(&a.invite(Some(g), false).await.unwrap().0)
+        .await
+        .unwrap();
+    // Ada lets Bo in; his app has not run since, so his profile has not
+    // come.
+    a.sync().await.unwrap();
+    let bo = a
+        .members(g)
+        .into_iter()
+        .find(|m| !m.me)
+        .expect("Bo is in the room")
+        .key;
+    let early = member(&a, g, bo);
+    assert!(!early.introduced, "{early:?}");
+    assert!(!early.verified, "{early:?}");
+    assert!(early.name.starts_with("someone ("), "{early:?}");
+    settle(&mut [&mut a, &mut b]).await;
+    let later = member(&a, g, bo);
+    assert!(later.introduced, "{later:?}");
+    assert!(
+        later.verified,
+        "Ada's own link marks him verified: {later:?}"
+    );
+    assert_eq!(later.name, "Bo");
+}

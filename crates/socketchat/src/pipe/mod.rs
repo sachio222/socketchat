@@ -13,14 +13,17 @@ use std::io::Write;
 use std::time::Duration;
 
 use socketchat_core::client::{
-    connection_lost, post_outcome_unknown, Client, Event, HeldEnd, SendOutcome,
+    connection_lost, post_outcome_unknown, suite_text, Client, Event, HeldEnd, SendOutcome,
 };
+use socketchat_core::net::NetError;
 use socketchat_core::sanitize::{clean_name, clean_text};
+use socketchat_core::settings::WhoCanInvite;
+use socketchat_core::CoreError;
 use socketchat_proto::msg::GroupId;
 
 use crate::{group_by_name, group_name, Fail};
 use input::{split_lines, Input, MAX_LINE};
-use protocol::{parse, Command, ErrorCode, Out};
+use protocol::{parse, Command, ErrorCode, MemberStatus, Out};
 use roster::Roster;
 
 /// How long the loop waits for the server before it syncs anyway. A push
@@ -48,20 +51,25 @@ pub fn report_open_failure(text: &str) {
     let _ = emit(&Out::error(None, None, ErrorCode::Failed, clean_text(text)));
 }
 
-/// The events the client kept, as events to print.
-fn outs(c: &Client, events: Vec<Event>) -> Vec<Out> {
+/// The events the client kept, as events to print, and for each message
+/// among them its room and `seq`, to mark read once it is printed.
+fn outs(c: &Client, events: Vec<Event>) -> (Vec<Out>, Vec<(GroupId, u64)>) {
     let mut closed: Vec<GroupId> = Vec::new();
     let mut outs = Vec::new();
+    let mut read = Vec::new();
     for e in events {
         match e {
-            Event::Message { group, line } => outs.push(Out::Message {
-                group: group_name(c, group),
-                from: clean_name(&line.sender),
-                text: clean_text(&line.text),
-                at: i64::try_from(line.sent_unix).unwrap_or(i64::MAX),
-                seq: line.seq,
-                notice: line.notice,
-            }),
+            Event::Message { group, line } => {
+                read.push((group, line.seq));
+                outs.push(Out::Message {
+                    group: group_name(c, group),
+                    from: clean_name(&line.sender),
+                    text: clean_text(&line.text),
+                    at: i64::try_from(line.sent_unix).unwrap_or(i64::MAX),
+                    seq: line.seq,
+                    notice: line.notice,
+                });
+            }
             Event::Warning(w) => outs.push(Out::Warning {
                 text: clean_text(&w),
             }),
@@ -80,7 +88,7 @@ fn outs(c: &Client, events: Vec<Event>) -> Vec<Out> {
             _ => {}
         }
     }
-    outs
+    (outs, read)
 }
 
 /// A room's name for an event after the room is gone.
@@ -93,16 +101,40 @@ fn room_name(name: &str) -> String {
     }
 }
 
-/// Prints what the client has kept, then who came and went.
-fn announce(c: &mut Client, roster: &mut Roster, synced: bool) -> Result<(), Fail> {
-    let events = c.take_events();
-    for out in roster.link(outs(c, events), synced) {
+/// Prints `events`, then who came and went. The messages printed are
+/// marked read in the profile, as the chat screen marks what it shows: the
+/// program reading stdout is the reader. A message that could not be
+/// printed stays unread.
+fn print(
+    c: &mut Client,
+    roster: &mut Roster,
+    events: Vec<Event>,
+    synced: bool,
+) -> Result<(), Fail> {
+    let (outs, read) = outs(c, events);
+    for out in roster.link(outs, synced) {
         emit(&out)?;
+    }
+    for (gid, seq) in read {
+        if let Err(e) = c.mark_seen_upto(gid, seq) {
+            emit(&Out::Warning {
+                text: clean_text(&format!(
+                    "Could not mark the messages in {} as read: {e}",
+                    group_name(c, gid)
+                )),
+            })?;
+        }
     }
     for out in roster.update(c) {
         emit(&out)?;
     }
     Ok(())
+}
+
+/// Prints what the client has kept, then who came and went.
+fn announce(c: &mut Client, roster: &mut Roster, synced: bool) -> Result<(), Fail> {
+    let events = c.take_events();
+    print(c, roster, events, synced)
 }
 
 /// What a sync found that a waiting send cares about.
@@ -135,18 +167,45 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
             _ => None,
         })
         .collect();
-    for out in roster.link(outs(c, dropped), synced) {
-        emit(&out)?;
-    }
-    for out in roster.update(c) {
-        emit(&out)?;
-    }
+    print(c, roster, dropped, synced)?;
     Ok(Pumped { ends })
 }
 
 /// An `error` event for a command, from the sentence the CLI would print.
 fn failed(id: Option<String>, op: &str, code: ErrorCode, text: &str) -> Out {
     Out::error(id, Some(op), code, clean_text(text))
+}
+
+/// A command that finds the connection gone says so, as the next sync
+/// would, so the loop does not wait a minute for a push.
+fn note_lost(roster: &mut Roster, e: &CoreError) -> Result<(), Fail> {
+    if connection_lost(e) {
+        if let Some(out) = roster.went_offline() {
+            emit(&out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The answer for a room command that failed. `unknown` is the sentence
+/// for a request that went out and whose answer never came; a refusal from
+/// the server is `not-allowed`.
+fn command_failed(
+    roster: &mut Roster,
+    id: Option<String>,
+    op: &str,
+    e: CoreError,
+    unknown: &str,
+) -> Result<Out, Fail> {
+    note_lost(roster, &e)?;
+    if post_outcome_unknown(&e) {
+        return Ok(failed(id, op, ErrorCode::OutcomeUnknown, unknown));
+    }
+    let code = match e {
+        CoreError::Net(NetError::Refused(_)) => ErrorCode::NotAllowed,
+        _ => ErrorCode::Failed,
+    };
+    Ok(failed(id, op, code, &Fail::from(e).1))
 }
 
 /// The answer for a text that is known not to have gone out.
@@ -241,18 +300,152 @@ async fn send(
             })
         }
         Err(e) => {
-            // A command that finds the connection gone says so, as the next
-            // sync would, so the loop does not wait a minute for a push.
-            if connection_lost(&e) {
-                if let Some(out) = roster.went_offline() {
-                    emit(&out)?;
-                }
-            }
+            note_lost(roster, &e)?;
             if post_outcome_unknown(&e) {
                 return Ok(outcome_unknown(id));
             }
             Ok(failed(id, "send", ErrorCode::Failed, &Fail::from(e).1))
         }
+    }
+}
+
+/// The room `group` names, or the `no-such-group` answer for `op`.
+// The error is the answer to print, so the caller prints it as it is.
+#[allow(clippy::result_large_err)]
+fn room(c: &Client, id: &Option<String>, op: &str, group: &str) -> Result<GroupId, Out> {
+    group_by_name(c, group)
+        .map_err(|Fail(_, msg)| failed(id.clone(), op, ErrorCode::NoSuchGroup, &msg))
+}
+
+/// Whether this profile is an admin of room `gid`.
+fn is_admin(c: &Client, gid: GroupId) -> bool {
+    c.members(gid).iter().any(|m| m.me && m.admin)
+}
+
+/// Makes an invite link for a room, as `socketchat invite --group` does.
+/// The link is a secret: whoever holds it can join.
+async fn invite(
+    c: &mut Client,
+    roster: &mut Roster,
+    id: Option<String>,
+    group: &str,
+) -> Result<Out, Fail> {
+    let gid = match room(c, &id, "invite", group) {
+        Ok(g) => g,
+        Err(out) => return Ok(out),
+    };
+    // A room that lets only admins invite refuses everyone else before
+    // anything is sent; core says why in its own words.
+    let admins_only = c
+        .room_settings(gid)
+        .is_some_and(|s| s.invite == WhoCanInvite::Admins);
+    let refused_here = admins_only && !is_admin(c, gid);
+    match c.invite(Some(gid), false).await {
+        Ok((link, _)) => Ok(Out::Invite {
+            id,
+            group: group_name(c, gid),
+            link: link.to_string(),
+        }),
+        Err(e) if refused_here => Ok(failed(
+            id,
+            "invite",
+            ErrorCode::NotAllowed,
+            &Fail::from(e).1,
+        )),
+        Err(e) => command_failed(roster, id, "invite", e, INVITE_UNKNOWN),
+    }
+}
+
+/// The answer for an invite whose request went out and whose answer never
+/// came.
+const INVITE_UNKNOWN: &str = "The connection dropped while the invite was being made, so the server may or may not hold it. No link came back, so nobody can use it. Send invite again for a new link.";
+
+/// A room's members and encryption, as `socketchat status --group` reads
+/// them from this profile.
+fn status(c: &Client, id: Option<String>, group: &str) -> Out {
+    let gid = match room(c, &id, "status", group) {
+        Ok(g) => g,
+        Err(out) => return out,
+    };
+    let suite = c.room_suite(gid);
+    Out::Status {
+        id,
+        group: group_name(c, gid),
+        suite: suite.map(suite_text).unwrap_or_default(),
+        post_quantum: suite.is_some_and(socketchat_core::suite::post_quantum),
+        members: c
+            .members(gid)
+            .into_iter()
+            .map(|m| MemberStatus {
+                name: clean_name(&m.name),
+                verified: m.verified,
+                admin: m.admin,
+                you: m.me,
+            })
+            .collect(),
+    }
+}
+
+/// Removes a member from a room. Only an admin may; the server refuses
+/// anyone else too.
+async fn remove(
+    c: &mut Client,
+    roster: &mut Roster,
+    id: Option<String>,
+    group: &str,
+    member: &str,
+) -> Result<Out, Fail> {
+    let gid = match room(c, &id, "remove", group) {
+        Ok(g) => g,
+        Err(out) => return Ok(out),
+    };
+    let room = group_name(c, gid);
+    let them = match c.members_named(gid, member).as_slice() {
+        [m] => m.clone(),
+        [] => {
+            return Ok(failed(
+                id,
+                "remove",
+                ErrorCode::NoSuchMember,
+                &format!("Nobody called {member} is in {room}."),
+            ))
+        }
+        [m, ..] => {
+            let tag: String = m.key.0[..2].iter().map(|b| format!("{b:02x}")).collect();
+            return Ok(failed(
+                id,
+                "remove",
+                ErrorCode::Failed,
+                &format!(
+                    "More than one person in {room} is called {member}. Add the start of their key, like {member}#{tag}."
+                ),
+            ));
+        }
+    };
+    let name = clean_name(&them.name);
+    if !is_admin(c, gid) {
+        return Ok(failed(
+            id,
+            "remove",
+            ErrorCode::NotAllowed,
+            &format!("Only an admin can remove people from {room}."),
+        ));
+    }
+    match c.remove_member(gid, &them.key).await {
+        Ok(()) => Ok(Out::Removed {
+            id,
+            group: room,
+            member: name,
+        }),
+        Err(e) => command_failed(
+            roster,
+            id,
+            "remove",
+            e,
+            &format!(
+                "The connection dropped while {name} was being removed, so {name} may or may not still be in {room}. Check with status before you try again."
+            ),
+        ),
     }
 }
 
@@ -294,16 +487,19 @@ async fn answer(c: &mut Client, roster: &mut Roster, input: Input) -> Result<Flo
         Err(out) => out,
         Ok(Command::Quit) => return Ok(Flow::Quit),
         Ok(Command::Send { id, group, text }) => send(c, roster, id, &group, &text).await?,
-        // The other commands arrive with the file and room commands.
-        Ok(
-            Command::SendFile { id, .. }
-            | Command::Save { id, .. }
-            | Command::Invite { id, .. }
-            | Command::Status { id, .. }
-            | Command::Remove { id, .. },
-        ) => Out::error(
+        Ok(Command::Invite { id, group }) => invite(c, roster, id, &group).await?,
+        Ok(Command::Status { id, group }) => status(c, id, &group),
+        Ok(Command::Remove { id, group, member }) => remove(c, roster, id, &group, &member).await?,
+        // The file commands arrive with the file change.
+        Ok(Command::SendFile { id, .. }) => failed(
             id,
-            None,
+            "send_file",
+            ErrorCode::Failed,
+            "That command is not available yet.",
+        ),
+        Ok(Command::Save { id, .. }) => failed(
+            id,
+            "save",
             ErrorCode::Failed,
             "That command is not available yet.",
         ),

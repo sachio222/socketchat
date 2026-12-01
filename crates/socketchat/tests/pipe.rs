@@ -535,3 +535,207 @@ fn pipe_sends_a_held_text_while_another_server_is_down() {
     let o = run(&ada, &["log", "--group", "Demo"]);
     assert!(out(&o).contains(&format!("bo: m{held}")), "{}", out(&o));
 }
+
+/// Ada on a server with a room called Demo that only she is in.
+fn ada_alone_in_demo() -> (Server, tempfile::TempDir, PathBuf) {
+    let (s, home, ada) = ada_on_server();
+    let o = run(&ada, &["new", "Demo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    (s, home, ada)
+}
+
+#[test]
+fn pipe_invite_lets_a_new_member_in_verified() {
+    let (_s, home, ada) = ada_alone_in_demo();
+    let bo = home.path().join("bo");
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"invite","id":"i","group":"Demo"}"#);
+    let inv = p.wait_for("invite", SECS);
+    assert_eq!(inv["id"], "i", "{inv}");
+    assert_eq!(inv["group"], "Demo", "{inv}");
+    let link = inv["link"].as_str().unwrap().to_string();
+    assert!(link.starts_with("socketchat://"), "{inv}");
+    // `run` gives Bo's join no stdin, as `join <link> < /dev/null` does.
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    let joined_at = Instant::now();
+    // Ada's pipe lets Bo in by push. Bo's name and identity reach Ada only
+    // from Bo's app, once it has seen Ada confirm the invite: the sync
+    // after his join that tells him he is in.
+    let o = run(&bo, &["sync"]);
+    assert!(out(&o).contains("You joined Demo"), "{}", out(&o));
+    let synced_at = Instant::now();
+    // The first `joined` names him and carries the verified mark: none
+    // prints for a member whose profile has not arrived.
+    let j = p.wait_for("joined", Duration::from_secs(5));
+    println!(
+        "joined printed {:?} after Bo's join returned, {:?} after his sync returned",
+        joined_at.elapsed(),
+        synced_at.elapsed()
+    );
+    assert!(joined_at.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        j,
+        serde_json::json!({"ev":"joined","group":"Demo","name":"bo","verified":true})
+    );
+    assert_eq!(count_for(&mut p, "joined", 1), 0, "a second joined");
+}
+
+#[test]
+fn pipe_status_names_the_post_quantum_suite() {
+    let (_s, _home, ada, _bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"status","id":"s","group":"demo"}"#);
+    let st = p.wait_for("status", SECS);
+    assert_eq!(st["id"], "s", "{st}");
+    assert_eq!(st["group"], "Demo", "{st}");
+    assert_eq!(
+        st["suite"], "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519 (0x004F)",
+        "{st}"
+    );
+    assert_eq!(st["post_quantum"], true, "{st}");
+    let members = st["members"].as_array().unwrap();
+    let me = members.iter().find(|m| m["name"] == "ada").expect("Ada");
+    assert_eq!(me["you"], true, "{st}");
+    assert_eq!(me["admin"], true, "{st}");
+    let bo = members.iter().find(|m| m["name"] == "bo").expect("Bo");
+    assert_eq!(bo["you"], false, "{st}");
+    assert_eq!(bo["admin"], false, "{st}");
+    assert_eq!(members.len(), 2, "{st}");
+}
+
+#[test]
+fn pipe_status_of_an_unknown_room_is_no_such_group() {
+    let (_s, _home, ada) = ada_alone_in_demo();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    for op in ["status", "invite"] {
+        p.send(&format!(r#"{{"op":"{op}","id":"{op}","group":"nope"}}"#));
+        let e = p.wait_for("error", SECS);
+        assert_eq!(e["code"], "no-such-group", "{e}");
+        assert_eq!(e["id"], op, "{e}");
+        assert_eq!(e["op"], op, "{e}");
+    }
+    p.send(r#"{"op":"remove","id":"r","group":"nope","member":"bo"}"#);
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["code"], "no-such-group", "{e}");
+    assert_eq!(e["op"], "remove", "{e}");
+}
+
+#[test]
+fn pipe_remove_takes_a_member_out() {
+    let (_s, _home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"remove","id":"r","group":"Demo","member":"Bo"}"#);
+    let r = p.wait_for("removed", SECS);
+    assert_eq!(
+        r,
+        serde_json::json!({"ev":"removed","id":"r","group":"Demo","member":"bo"})
+    );
+    let left = p.wait_for("left", SECS);
+    assert_eq!(
+        left,
+        serde_json::json!({"ev":"left","group":"Demo","name":"bo"})
+    );
+    let o = run(&bo, &["sync"]);
+    assert!(
+        out(&o).contains("You are no longer in Demo."),
+        "{}",
+        out(&o)
+    );
+}
+
+#[test]
+fn pipe_remove_unknown_member_is_an_error() {
+    let (_s, _home, ada, _bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"remove","id":"z","group":"Demo","member":"zed"}"#);
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["code"], "no-such-member", "{e}");
+    assert_eq!(e["id"], "z", "{e}");
+    assert_eq!(e["op"], "remove", "{e}");
+    assert!(e["text"].as_str().unwrap().contains("zed"), "{e}");
+}
+
+#[test]
+fn pipe_remove_by_a_member_who_is_not_an_admin_is_not_allowed() {
+    let (_s, _home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"remove","id":"n","group":"Demo","member":"ada"}"#);
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["code"], "not-allowed", "{e}");
+    assert_eq!(e["id"], "n", "{e}");
+    assert_eq!(e["op"], "remove", "{e}");
+    p.send(r#"{"op":"quit"}"#);
+    p.exit(Duration::from_secs(5));
+    // Ada is still in the room: she can post, and Bo reads it.
+    let o = run(&ada, &["send", "--group", "Demo", "still here"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&bo, &["log", "--group", "Demo"]);
+    assert!(out(&o).contains("ada: still here"), "{}", out(&o));
+}
+
+#[test]
+fn pipe_invite_and_remove_report_a_lost_server_once() {
+    let (mut s, _home, ada, _bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    // Commands are read after the first sync, which brings Bo's name.
+    p.send(r#"{"op":"status","group":"Demo"}"#);
+    let st = p.wait_for("status", SECS);
+    assert!(st.to_string().contains(r#""name":"bo""#), "{st}");
+    stop_server(&mut s);
+    p.send(r#"{"op":"invite","id":"i","group":"Demo"}"#);
+    p.send(r#"{"op":"remove","id":"r","group":"Demo","member":"bo"}"#);
+    let end = Instant::now() + Duration::from_secs(5);
+    let (mut disconnects, mut answered) = (0, Vec::new());
+    while answered.len() < 2 {
+        let e = p.next_event(end.saturating_duration_since(Instant::now()));
+        match e["ev"].as_str().unwrap() {
+            "disconnected" => disconnects += 1,
+            "error" if e["id"] == "i" || e["id"] == "r" => {
+                assert!(
+                    e["code"] == "failed" || e["code"] == "outcome-unknown",
+                    "{e}"
+                );
+                answered.push(e["op"].as_str().unwrap().to_string());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(answered, ["invite", "remove"]);
+    disconnects += count_for(&mut p, "disconnected", 2);
+    assert_eq!(disconnects, 1, "disconnected printed {disconnects} times");
+}
+
+#[test]
+fn pipe_marks_what_it_printed_as_read() {
+    let (_s, _home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    for text in ["first", "second"] {
+        let o = run(&bo, &["send", "--group", "Demo", text]);
+        assert!(o.status.success(), "{}", out(&o));
+        let m = p.wait_for("message", SECS);
+        assert_eq!(m["text"], text, "{m}");
+    }
+    p.send(r#"{"op":"quit"}"#);
+    assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
+    // A restart prints neither again.
+    let mut again = PipeProc::start(&ada);
+    again.wait_for("ready", SECS);
+    assert_eq!(count_for(&mut again, "message", 2), 0, "printed again");
+    again.send(r#"{"op":"quit"}"#);
+    again.exit(Duration::from_secs(5));
+    // `log` shows the oldest unread lines when more are unread than its
+    // limit, and the newest when none are: with both read, the newest.
+    let o = run(&ada, &["log", "--group", "Demo", "--limit", "1"]);
+    let log = out(&o);
+    assert!(log.contains("bo: second"), "{log}");
+    assert!(!log.contains("first"), "{log}");
+}

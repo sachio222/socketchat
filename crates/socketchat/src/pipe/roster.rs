@@ -27,7 +27,11 @@ pub(super) struct Roster {
 }
 
 impl Roster {
-    /// The members of every room this profile is in, other than itself.
+    /// The members of every room this profile is in, other than itself,
+    /// whose profile has arrived. Until it does a member has no name yet
+    /// and no verified mark, even one this profile invited, so `joined`
+    /// waits for it, and a member who leaves before it arrives was never
+    /// announced.
     fn members(c: &Client) -> HashMap<GroupId, Vec<Seen>> {
         c.groups()
             .into_iter()
@@ -36,7 +40,7 @@ impl Roster {
                 let people = c
                     .members(g.id)
                     .into_iter()
-                    .filter(|m| !m.me)
+                    .filter(|m| !m.me && m.introduced)
                     .map(|m| Seen {
                         key: m.key,
                         name: clean_name(&m.name),

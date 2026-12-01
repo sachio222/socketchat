@@ -16,7 +16,7 @@ use socketchat_proto::msg::{GroupId, Request, Response, WelcomeOut};
 
 use super::{
     connection_lost, key_of, kind, mark_command, mls_err, room_label, server_text, slowed, AppMsg,
-    Client, DmAsk, Event, ADD_LINK_PREFIX,
+    Client, DmAsk, Event, MemberView, ADD_LINK_PREFIX,
 };
 use crate::add::{
     knows_add, new_ask, new_key_pair, open_answer, open_offer, seal_answer, seal_offer, Answer,
@@ -165,6 +165,14 @@ fn split_tag(typed: &str) -> (&str, Option<String>) {
         }
         _ => (typed, None),
     }
+}
+
+/// Whether member `m` is the one a name split by [`split_tag`] names: the
+/// name, ignoring case and extra spaces, and when a tag was given, the start
+/// of their key in that room.
+fn named(m: &MemberView, name: &str, tag: Option<&str>) -> bool {
+    let hex: String = m.key.0.iter().map(|b| format!("{b:02x}")).collect();
+    same_name(name, &m.name) && tag.is_none_or(|t| hex.starts_with(t))
 }
 
 /// " (verified)" for someone this person verified.
@@ -371,6 +379,17 @@ impl Client {
         false
     }
 
+    /// The members of room `gid`, other than this person, that `typed`
+    /// names, by the rule `invite --group <room> <name>` uses: a name, or
+    /// a name and the start of the person's key, as `Bo#1a2b`.
+    pub fn members_named(&self, gid: GroupId, typed: &str) -> Vec<MemberView> {
+        let (name, tag) = split_tag(typed);
+        self.members(gid)
+            .into_iter()
+            .filter(|m| !m.me && named(m, name, tag.as_deref()))
+            .collect()
+    }
+
     /// The one person `typed` names among everyone who shares a room with
     /// this person, or why there is not exactly one.
     fn add_lookup(&self, typed: &str) -> Result<Candidate, CoreError> {
@@ -387,11 +406,7 @@ impl Client {
                 .map(|m| (m.key, m.identity))
                 .collect();
             for m in self.members(g) {
-                let hex: String = m.key.0.iter().map(|b| format!("{b:02x}")).collect();
-                if m.me
-                    || !same_name(name, &m.name)
-                    || tag.as_ref().is_some_and(|t| !hex.starts_with(t.as_str()))
-                {
+                if m.me || !named(&m, name, tag.as_deref()) {
                     continue;
                 }
                 // Someone whose profile has not arrived cannot be told apart
