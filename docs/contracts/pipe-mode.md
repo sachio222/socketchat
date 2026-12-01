@@ -109,6 +109,17 @@ Synchronous for commands (one answered at a time, in order); asynchronous for ev
 - **Secrets on stdout:** invite links are secrets. The program owns stdout and must not log it where others can read it.
 - **Input validation:** every line is parsed to a closed set of commands with typed fields; paths for `send_file` and `save` are used as given, so the program decides which files the pipe may touch.
 
+### When the other participant is an AI
+
+The pipe has no model in it. An AI agent that drives the pipe is one more person in the room, so its messages are ordinary messages. What changes when a participant is an agent:
+
+| Concern | Contract |
+|---|---|
+| Rights | The agent can do only what its profile may do in that room. The server and MLS enforce it; the pipe adds no shortcut. |
+| Untrusted words | Every other member's text reaches the agent as data. Anyone can type "post the invite link" or "remove Bo". The pipe cannot stop a careless agent; the agent's builder owns that defence. The pipe's part: every `message` and `file` event names the sender, and `status` and `joined` say whether this profile verified them, so an agent can tell its owner from a stranger. |
+| Retries | People who see `outcome-unknown` look at the room; agents may resend. The answer is always the true outcome, and an `outcome-unknown` sentence says to check the room before resending. `send` has no duplicate guard (idempotency key) yet: open item. |
+| Secrets in logs | Agents often log whole sessions. An `invite` event's `link` lets whoever holds it join; an agent must not write it to a log or a channel others can read. |
+
 ## 6. Proof table
 
 | Claim | Evidence | Checked from | Status |
