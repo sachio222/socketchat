@@ -121,7 +121,10 @@ const SECS: Duration = Duration::from_secs(10);
 
 /// Ada on a server, with no rooms. Her folder is named `ada`.
 fn ada_on_server() -> (Server, tempfile::TempDir, PathBuf) {
-    let s = server();
+    ada_on(server())
+}
+
+fn ada_on(s: Server) -> (Server, tempfile::TempDir, PathBuf) {
     let home = tempfile::tempdir().unwrap();
     let ada = home.path().join("ada");
     let o = run(&ada, &["join", &server_invite(&s)]);
@@ -131,7 +134,11 @@ fn ada_on_server() -> (Server, tempfile::TempDir, PathBuf) {
 
 /// Ada and Bo in a room called Demo.
 fn demo_room() -> (Server, tempfile::TempDir, PathBuf, PathBuf) {
-    let (s, home, ada) = ada_on_server();
+    demo_room_on(server())
+}
+
+fn demo_room_on(s: Server) -> (Server, tempfile::TempDir, PathBuf, PathBuf) {
+    let (s, home, ada) = ada_on(s);
     let bo = home.path().join("bo");
     let o = run(&ada, &["new", "Demo"]);
     assert!(o.status.success(), "{}", out(&o));
@@ -279,4 +286,75 @@ fn pipe_exits_one_when_the_profile_is_open_elsewhere() {
     );
     assert_eq!(second.exit(Duration::from_secs(5)).code(), Some(1));
     assert!(!second.has_output(), "more output after the error");
+}
+
+#[test]
+fn pipe_finishes_a_send_when_stdin_closes_then_exits_zero() {
+    let (_s, _home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"send","id":"last","group":"demo","text":"on my way out"}"#);
+    p.close_stdin();
+    let sent = p.next_event(SECS);
+    assert_eq!(sent["ev"], "sent", "{sent}");
+    assert_eq!(sent["id"], "last");
+    assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
+    // Everything after it was whole lines: next_event parsed each one.
+    while let Ok(line) = p.lines.try_recv() {
+        serde_json::from_str::<serde_json::Value>(&line).expect("a partial line");
+    }
+    let o = run(&bo, &["log", "--group", "Demo"]);
+    assert!(out(&o).contains("ada: on my way out"), "{}", out(&o));
+}
+
+#[test]
+fn pipe_does_not_spin_when_a_held_text_waits_and_the_server_is_gone() {
+    // Bo is not an admin, so the room's pace applies to him: one message in
+    // a burst, then one every ten minutes.
+    let s = common::server_with_config(|c| {
+        c.lines()
+            .map(|l| match l.split('=').next().map(str::trim) {
+                Some("rate_burst_messages") => "rate_burst_messages = 2".to_string(),
+                Some("rate_seconds_per_message") => "rate_seconds_per_message = 600".to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let (mut s, _home, _ada, bo) = demo_room_on(s);
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    // Send until the room holds one: an answer that does not come at once.
+    let mut held = None;
+    for n in 1..=10 {
+        p.send(&format!(
+            r#"{{"op":"send","id":"{n}","group":"demo","text":"m{n}"}}"#
+        ));
+        match p.lines.recv_timeout(Duration::from_millis(1500)) {
+            Ok(line) => assert!(line.contains("\"sent\""), "{line}"),
+            Err(_) => {
+                held = Some(n.to_string());
+                break;
+            }
+        }
+    }
+    let held = held.expect("the room never held a text");
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["id"], held.as_str(), "{e}");
+    assert!(e["text"].as_str().unwrap().contains("connection"), "{e}");
+    // Quiet for a while, then `quit` is still heard.
+    let mut disconnects = 0;
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Ok(line) = p.lines.recv_timeout(Duration::from_millis(100)) {
+            if line.contains("\"disconnected\"") {
+                disconnects += 1;
+            }
+        }
+    }
+    assert!(disconnects <= 1, "{disconnects} disconnected events");
+    p.send(r#"{"op":"quit"}"#);
+    assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
 }

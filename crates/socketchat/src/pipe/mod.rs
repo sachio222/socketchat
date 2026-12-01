@@ -22,6 +22,10 @@ use protocol::{parse, Command, ErrorCode, Out};
 /// ends the wait at once, so a quiet room costs nothing.
 const IDLE_PIPE: Duration = Duration::from_secs(60);
 
+/// How long the loop rests between tries while the server is out of reach.
+/// A command waits at most this long to be read.
+const OFFLINE_RETRY: Duration = Duration::from_secs(1);
+
 /// The longest command line read, in bytes. A longer line is discarded as it
 /// arrives and answered with `bad-json`, so memory stays bounded.
 const MAX_LINE: usize = 2 * 1024 * 1024;
@@ -104,9 +108,13 @@ struct Seen {
     verified: bool,
 }
 
-/// Who is in each room, so a sync can say who came and who went.
-#[derive(Default)]
-struct Roster(HashMap<GroupId, Vec<Seen>>);
+/// What the last sync left: who is in each room, so the next can say who
+/// came and who went, and whether the server connection is down, so that
+/// `disconnected` prints once per outage and not once per failed retry.
+struct Roster {
+    rooms: HashMap<GroupId, Vec<Seen>>,
+    offline: bool,
+}
 
 impl Roster {
     /// The members of every room this profile is in, other than itself.
@@ -132,7 +140,22 @@ impl Roster {
 
     /// The rooms as they are now, with nothing reported.
     fn of(c: &Client) -> Roster {
-        Roster(Roster::members(c))
+        Roster {
+            rooms: Roster::members(c),
+            offline: false,
+        }
+    }
+
+    /// Drops a `disconnected` while already offline and a `reconnected`
+    /// while not.
+    fn link(&mut self, outs: Vec<Out>) -> Vec<Out> {
+        outs.into_iter()
+            .filter(|o| match o {
+                Out::Disconnected => !std::mem::replace(&mut self.offline, true),
+                Out::Reconnected => std::mem::replace(&mut self.offline, false),
+                _ => true,
+            })
+            .collect()
     }
 
     /// `joined` and `left` events for what changed since the last call. A
@@ -142,7 +165,7 @@ impl Roster {
         let now = Roster::members(c);
         let mut outs = Vec::new();
         for (gid, people) in &now {
-            let Some(before) = self.0.get(gid) else {
+            let Some(before) = self.rooms.get(gid) else {
                 continue;
             };
             let group = group_name(c, *gid);
@@ -166,7 +189,7 @@ impl Roster {
                 });
             }
         }
-        self.0 = now;
+        self.rooms = now;
         outs
     }
 }
@@ -219,7 +242,7 @@ fn room_name(name: &str) -> String {
 /// Prints what the client has kept, then who came and went.
 fn announce(c: &mut Client, roster: &mut Roster) -> Result<(), Fail> {
     let events = c.take_events();
-    for out in outs(c, events) {
+    for out in roster.link(outs(c, events)) {
         emit(&out)?;
     }
     for out in roster.update(c) {
@@ -228,10 +251,17 @@ fn announce(c: &mut Client, roster: &mut Roster) -> Result<(), Fail> {
     Ok(())
 }
 
+/// What a sync found that a waiting send cares about.
+struct Pumped {
+    /// A text held for the room was dropped, because its members changed.
+    not_sent: bool,
+    /// The connection to a server was lost during the sync.
+    disconnected: bool,
+}
+
 /// Syncs and prints what came in. A failed sync is an `error` event, not
-/// the end: the connection may come back. Returns whether a text held for
-/// `watch` was dropped, because the room's members changed while it waited.
-async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Result<bool, Fail> {
+/// the end: the connection may come back.
+async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Result<Pumped, Fail> {
     if let Err(e) = c.sync().await {
         emit(&Out::error(
             None,
@@ -246,13 +276,17 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
             .iter()
             .any(|e| matches!(e, Event::NotSent { group, .. } if *group == g))
     });
-    for out in outs(c, dropped) {
+    let disconnected = dropped.iter().any(|e| matches!(e, Event::Disconnected));
+    for out in roster.link(outs(c, dropped)) {
         emit(&out)?;
     }
     for out in roster.update(c) {
         emit(&out)?;
     }
-    Ok(not_sent)
+    Ok(Pumped {
+        not_sent,
+        disconnected,
+    })
 }
 
 /// An `error` event for a command, from the sentence the CLI would print.
@@ -286,7 +320,8 @@ async fn send(
         Ok(SendOutcome::Held { .. }) => {
             while c.held(gid) > 0 {
                 c.wait(IDLE_PIPE).await;
-                if pump(c, roster, Some(gid)).await? {
+                let seen = pump(c, roster, Some(gid)).await?;
+                if seen.not_sent {
                     return Ok(failed(
                         id,
                         "send",
@@ -294,7 +329,9 @@ async fn send(
                         "Not sent, because the people in this room changed while it waited. Send it again if you still want to.",
                     ));
                 }
-                if !c.connected() {
+                // A lost connection leaves no connection to ask, so
+                // `connected` stays true; the lost event is the sign.
+                if seen.disconnected || !c.connected() {
                     return Ok(failed(
                         id,
                         "send",
@@ -410,6 +447,11 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
             }
             _ = c.wait(IDLE_PIPE) => {
                 pump(&mut c, &mut roster, None).await?;
+                // With the server out of reach, a held text is always due
+                // and the wait returns at once: pause between tries.
+                if roster.offline {
+                    tokio::time::sleep(OFFLINE_RETRY).await;
+                }
             }
         }
     }
