@@ -481,3 +481,57 @@ fn pipe_reports_a_lost_server_when_a_command_finds_it_first() {
     );
     assert_eq!(m["text"], "back again", "{m}");
 }
+
+#[test]
+fn pipe_sends_a_held_text_while_another_server_is_down() {
+    // Demo is on server A, whose pace holds Bo's third text for ten
+    // seconds. Bo also has a room of his own on server B.
+    let a = common::server_with_config(|c| {
+        c.lines()
+            .map(|l| match l.split('=').next().map(str::trim) {
+                Some("rate_burst_messages") => "rate_burst_messages = 2".to_string(),
+                Some("rate_seconds_per_message") => "rate_seconds_per_message = 10".to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let (_a, _home, ada, bo) = demo_room_on(a);
+    let mut b = server();
+    let o = run(&bo, &["join", &server_invite(&b)]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&bo, &["new", "Solo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    let mut held = None;
+    for n in 1..=10 {
+        p.send(&format!(
+            r#"{{"op":"send","id":"{n}","group":"demo","text":"m{n}"}}"#
+        ));
+        match p.lines.recv_timeout(Duration::from_millis(1500)) {
+            Ok(line) => assert!(line.contains("\"sent\""), "{line}"),
+            Err(_) => {
+                held = Some(n);
+                break;
+            }
+        }
+    }
+    let held = held.expect("the room never held a text");
+    // Server B goes while Demo's text still waits; its loss wakes the pipe
+    // long before the text is due.
+    stop_server(&mut b);
+    let end = Instant::now() + Duration::from_secs(20);
+    let answer = loop {
+        let e = p.next_event(end.saturating_duration_since(Instant::now()));
+        if e["id"] == held.to_string().as_str() {
+            break e;
+        }
+    };
+    assert_eq!(answer["ev"], "sent", "{answer}");
+    assert_eq!(answer["group"], "Demo", "{answer}");
+    p.send(r#"{"op":"quit"}"#);
+    p.exit(Duration::from_secs(5));
+    let o = run(&ada, &["log", "--group", "Demo"]);
+    assert!(out(&o).contains(&format!("bo: m{held}")), "{}", out(&o));
+}

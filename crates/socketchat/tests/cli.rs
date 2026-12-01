@@ -4,7 +4,9 @@ use std::process::{Output, Stdio};
 
 mod common;
 
-use common::{bin, out, pass, run, server, server_at, server_invite, server_with_config};
+use common::{
+    bin, out, pass, run, server, server_at, server_invite, server_with_config, stop_server,
+};
 
 /// The tests run every command with Windows' 1 MiB main-thread stack.
 #[cfg(unix)]
@@ -1253,4 +1255,68 @@ fn invite_by_name_through_binary() {
         "{}",
         out(&o)
     );
+}
+
+#[test]
+fn send_waits_out_a_held_text_while_another_server_is_down() {
+    // Demo is on server A, whose pace holds Bo's third text for ten
+    // seconds. Bo also has a room of his own on server B.
+    let a = server_with_config(|c| {
+        c.lines()
+            .map(|l| match l.split('=').next().map(str::trim) {
+                Some("rate_burst_messages") => "rate_burst_messages = 2".to_string(),
+                Some("rate_seconds_per_message") => "rate_seconds_per_message = 10".to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let home = tempfile::tempdir().unwrap();
+    let ada = home.path().join("ada");
+    let bo = home.path().join("bo");
+    assert!(run(&ada, &["join", &server_invite(&a)]).status.success());
+    assert!(run(&ada, &["new", "Demo"]).status.success());
+    let o = run(&ada, &["invite", "--group", "Demo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let link = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(run(&ada, &["sync"]).status.success());
+    assert!(run(&bo, &["sync"]).status.success());
+    let mut b = server();
+    let o = run(&bo, &["join", &server_invite(&b)]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&bo, &["new", "Solo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    // Send until one is held: that send keeps running and says so.
+    let mut held = None;
+    for n in 1..=10 {
+        let mut child = bin()
+            .args(["send", "--group", "Demo", &format!("m{n}")])
+            .env("SOCKETCHAT_HOME", &bo)
+            .env("SOCKETCHAT_PASSPHRASE", pass())
+            .env("SOCKETCHAT_NAME", "bo")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = BufReader::new(child.stderr.take().unwrap());
+        let mut first = String::new();
+        err.read_line(&mut first).unwrap();
+        if first.contains("limits fast posting") {
+            held = Some((n, child, err));
+            break;
+        }
+        assert!(child.wait().unwrap().success(), "m{n}: {first}");
+    }
+    let (n, mut child, mut err) = held.expect("the room never held a text");
+    // Server B goes while Demo's text still waits.
+    stop_server(&mut b);
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut err, &mut said).unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}: {said}");
+    let o = run(&ada, &["log", "--group", "Demo"]);
+    assert!(out(&o).contains(&format!("bo: m{n}")), "{}", out(&o));
 }

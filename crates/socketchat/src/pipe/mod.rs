@@ -274,8 +274,6 @@ struct Pumped {
     /// How the texts held for the watched room ended in this sync, oldest
     /// first.
     ends: Vec<HeldEnd>,
-    /// The connection to a server was lost during the sync.
-    disconnected: bool,
 }
 
 /// Syncs and prints what came in. A failed sync is an `error` event, not
@@ -301,14 +299,13 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
             _ => None,
         })
         .collect();
-    let disconnected = dropped.iter().any(|e| matches!(e, Event::Disconnected));
     for out in roster.link(outs(c, dropped), synced) {
         emit(&out)?;
     }
     for out in roster.update(c) {
         emit(&out)?;
     }
-    Ok(Pumped { ends, disconnected })
+    Ok(Pumped { ends })
 }
 
 /// An `error` event for a command, from the sentence the CLI would print.
@@ -368,10 +365,11 @@ async fn send(
                 if let Some(last) = seen.ends.last() {
                     end = Some(last.clone());
                 }
-                // Losing a connection says nothing about this text unless
-                // it is still waiting: one that went, or was refused, has
-                // its own end above. A text still waiting was not tried.
-                if c.held(gid) > 0 && (seen.disconnected || !c.connected()) {
+                // Only this room's own server matters: another server's
+                // outage says nothing about this text. A text that went, or
+                // was refused, has its own end above; one still waiting
+                // while its server is gone was not tried.
+                if c.held(gid) > 0 && c.protocol_for(gid).is_none() {
                     c.drop_held(gid);
                     end = Some(HeldEnd::NotSent(
                         "the connection to the server dropped before the message went".into(),

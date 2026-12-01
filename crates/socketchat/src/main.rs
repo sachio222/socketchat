@@ -691,8 +691,9 @@ async fn profile_command(c: &mut Client, cmd: Cmd) -> Result<(), Fail> {
                     }
                     if end.is_none() {
                         synced?;
-                        let lost = events.iter().any(|e| matches!(e, Event::Disconnected));
-                        if c.held(gid) > 0 && (lost || !c.connected()) {
+                        // Only this room's own server matters; another
+                        // server's outage says nothing about this text.
+                        if c.held(gid) > 0 && c.protocol_for(gid).is_none() {
                             // Nothing was tried for it: dropped, so "not
                             // sent" stays true if the server comes back.
                             c.drop_held(gid);
