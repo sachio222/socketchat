@@ -152,6 +152,9 @@ The project checks dependencies with `cargo deny check` on every change. Its `de
   - 0348 needs rustls's brotli feature, which is off.
   - 0349 is a downgrade of a hybrid TLS key exchange; Socketchat's TLS uses classical key exchange only.
 - **RUSTSEC-2026-0173 (proc-macro-error2, unmaintained):** a macro crate that runs only at build time, under hpke-rs. It does not run in Socketchat, and no maintained replacement exists upstream yet.
+- **RUSTSEC-2026-0592 (url):** a crafted URL crashes `Url::origin()`. Fixed in url 2.5.9, which is under 30 days old, so the upgrade waits until 2026-12-20. It does not apply to Socketchat today: url arrives only through refinery, the database migration library, which parses its own configuration and never calls `origin()`.
+- **RUSTSEC-2026-0459 (libsqlite3-sys, SQLite CVE-2026-119375):** a database file written by a less trusted party can trigger a SQLite bug. The fix for Socketchat's SQLCipher build needs libsqlite3-sys 0.40, and OpenMLS's storage crate 0.3.0 requires an older rusqlite, so the upgrade waits for openmls_sqlite_storage 0.4.0. It does not apply to Socketchat today: the app's database is keyed with SQLCipher, which rejects pages that do not match the key before SQLite reads them, and the server's database sits in its private data folder, where anyone able to write already controls the server.
+- **RUSTSEC-2026-0620 (curve25519-dalek):** wrong results from the AVX-512 backend. Fixed in curve25519-dalek 5.1.0. It does not apply to Socketchat: that backend needs a nightly compiler for version 4.1.3 or AVX-512 build flags for 5.0.0, and Socketchat releases build on stable Rust without them. The advisory also says X25519's math is unaffected.
 
 ## Reporting a vulnerability
 

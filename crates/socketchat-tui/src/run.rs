@@ -151,18 +151,13 @@ const UNREACHABLE_LEAD: &str = "Could not reach ";
 const ASKING: &str = "Asking the server…";
 
 fn local_time(unix: u64) -> String {
-    clock_time(unix, &chrono::Local)
+    clock_time(unix, &jiff::tz::TimeZone::system())
 }
 
 /// The time of day `unix` falls on in `tz`, as a 24-hour clock with
 /// seconds (HH:MM:SS).
-fn clock_time<Tz: chrono::TimeZone>(unix: u64, tz: &Tz) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    chrono::DateTime::from_timestamp(unix as i64, 0)
-        .map(|t| t.with_timezone(tz).format("%H:%M:%S").to_string())
-        .unwrap_or_default()
+fn clock_time(unix: u64, tz: &jiff::tz::TimeZone) -> String {
+    crate::app::format_in(unix, tz, "%H:%M:%S")
 }
 
 fn expand(path: &str) -> PathBuf {
@@ -2143,11 +2138,13 @@ mod tests {
     #[test]
     fn chat_times_show_seconds_on_a_24_hour_clock() {
         // 2026-10-19 21:04:05 UTC, shown two hours east of UTC.
-        let tz = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(2));
         assert_eq!(clock_time(1_792_443_845, &tz), "23:04:05");
-        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let utc = jiff::tz::TimeZone::UTC;
         assert_eq!(clock_time(1_792_443_845, &utc), "21:04:05");
         assert_eq!(clock_time(9, &utc), "00:00:09");
+        // A time past the end of the calendar shows nothing.
+        assert_eq!(clock_time(u64::MAX, &utc), "");
     }
 
     /// Text the mouse selected goes on the clipboard, and the status line

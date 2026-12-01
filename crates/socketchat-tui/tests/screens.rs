@@ -1043,9 +1043,9 @@ fn details() -> RoomDetails {
 }
 
 fn utc_date(unix: u64) -> String {
-    chrono::DateTime::from_timestamp(unix as i64, 0)
+    jiff::Timestamp::from_second(unix as i64)
         .unwrap()
-        .format("%Y-%m-%d")
+        .strftime("%Y-%m-%d")
         .to_string()
 }
 
@@ -3374,9 +3374,9 @@ fn app_status() -> AppStatus {
 }
 
 fn utc_date_time(unix: u64) -> String {
-    chrono::DateTime::from_timestamp(unix as i64, 0)
+    jiff::Timestamp::from_second(unix as i64)
         .unwrap()
-        .format("%Y-%m-%d at %H:%M")
+        .strftime("%Y-%m-%d at %H:%M")
         .to_string()
 }
 

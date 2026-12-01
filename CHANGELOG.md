@@ -2,6 +2,16 @@
 
 Each release of socketchat has a section here. Version numbers follow [Semantic Versioning](https://semver.org): the first number changes when something stops working the old way, the second for new features, the third for fixes.
 
+## Unreleased
+
+### Changed
+
+- **Times and dates come from jiff**: chrono, the library that turned message times into your local clock, is no longer maintained (RUSTSEC-2026-0543). Socketchat now uses jiff for the same job. Times and dates show exactly as before.
+
+### Security
+
+- **Three dependency advisories checked**: `SECURITY.md` now says why RUSTSEC-2026-0592 (url), RUSTSEC-2026-0459 (SQLite) and RUSTSEC-2026-0620 (curve25519-dalek) do not apply to Socketchat, and what each upgrade waits for.
+
 ## 0.6.2 - 2026-10-27
 
 This release makes a file someone sends easy to save, and keeps the path of a file on your computer out of the chat.

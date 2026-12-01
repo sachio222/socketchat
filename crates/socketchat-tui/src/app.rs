@@ -318,26 +318,24 @@ pub fn update_about(
     }
 }
 
+/// `unix` in `tz`, written with the strftime pattern `fmt`, or nothing
+/// when `unix` lies outside the calendar.
+pub(crate) fn format_in(unix: u64, tz: &jiff::tz::TimeZone, fmt: &str) -> String {
+    i64::try_from(unix)
+        .ok()
+        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .map(|t| t.to_zoned(tz.clone()).strftime(fmt).to_string())
+        .unwrap_or_default()
+}
+
 /// The local date and time of `unix`, as "YYYY-MM-DD at HH:MM".
 pub fn local_date_time(unix: u64) -> String {
-    chrono::DateTime::from_timestamp(unix as i64, 0)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d at %H:%M")
-                .to_string()
-        })
-        .unwrap_or_default()
+    format_in(unix, &jiff::tz::TimeZone::system(), "%Y-%m-%d at %H:%M")
 }
 
 /// The local date `unix` falls on, as YYYY-MM-DD.
 pub fn local_date(unix: u64) -> String {
-    chrono::DateTime::from_timestamp(unix as i64, 0)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d")
-                .to_string()
-        })
-        .unwrap_or_default()
+    format_in(unix, &jiff::tz::TimeZone::system(), "%Y-%m-%d")
 }
 
 /// The line a room shows once to say it is end-to-end encrypted.
