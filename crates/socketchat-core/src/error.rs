@@ -22,6 +22,10 @@ pub enum CoreError {
     VideoNeedsConfirm,
     #[error("this photo keeps its location and device data; confirm before sending")]
     PhotoNeedsConfirm,
+    /// The server refused a file for being over its size limit, in whole
+    /// megabytes (1 MB = 1,000,000 bytes).
+    #[error("this file is larger than this server's limit of {limit_mb} MB")]
+    FileTooLarge { limit_mb: u64 },
     #[error("local storage: {0}")]
     Storage(String),
     /// A link names a server this profile already uses, with a different

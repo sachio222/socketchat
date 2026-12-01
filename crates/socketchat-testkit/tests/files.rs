@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use socketchat_core::net::NetError;
+use socketchat_core::client::Event;
 use socketchat_core::CoreError;
 use socketchat_proto::msg::GroupId;
 use socketchat_testkit::{settle, TestClient, TestServer};
@@ -273,10 +273,76 @@ async fn oversize_file_refused_before_upload() {
     std::fs::write(&p, vec![0u8; 2_000_000]).unwrap();
     let err = a.send_file(g, &p, false).await.unwrap_err();
     assert!(
-        matches!(err, CoreError::Net(NetError::Refused(ref m)) if m.contains("1 MB")),
+        matches!(err, CoreError::FileTooLarge { limit_mb: 1 }),
         "{err:?}"
     );
+    assert_eq!(
+        err.to_string(),
+        "this file is larger than this server's limit of 1 MB"
+    );
     assert_eq!(server_chunk_files(&s), 0);
+}
+
+/// Any other refusal of a new upload stays the server's refusal.
+#[tokio::test]
+async fn other_upload_refusals_are_not_called_too_large() {
+    let s = TestServer::start().await;
+    let (g, mut a, mut b) = pair(&s).await;
+    // Ada takes Bo out, so the server no longer counts him a member.
+    let bo = b.my_group_key(g).unwrap();
+    a.remove_member(g, &bo).await.unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("small.bin");
+    std::fs::write(&p, vec![0u8; 1000]).unwrap();
+    let err = b.send_file(g, &p, false).await.unwrap_err();
+    assert!(!matches!(err, CoreError::FileTooLarge { .. }), "{err:?}");
+}
+
+/// A file the room got is reported sent even when this app cannot keep its
+/// own line for it; the failed write is a warning.
+#[tokio::test]
+async fn a_file_the_server_took_is_sent_though_its_copy_was_not_saved() {
+    let s = TestServer::start().await;
+    let (g, mut a, mut b) = pair(&s).await;
+    a.take_events();
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("notes.bin");
+    std::fs::write(&p, vec![7u8; 1000]).unwrap();
+    a.test_fail_next_message_write();
+    let offer = a.send_file(g, &p, false).await.expect("the file went");
+    let warned = a.take_events().into_iter().any(|e| {
+        matches!(e, Event::Warning(ref w) if w.contains("notes.bin") && w.contains("could not save"))
+    });
+    assert!(warned, "no warning about the unsaved copy");
+    settle(&mut [&mut a, &mut b]).await;
+    assert_eq!(b.files(g).pop().map(|f| f.id), Some(offer.id));
+}
+
+/// The event for an offered file names the room line that says it was
+/// sent, so a reader can mark that line read.
+#[tokio::test]
+async fn a_file_offer_names_its_room_line() {
+    let s = TestServer::start().await;
+    let (g, mut a, mut b) = pair(&s).await;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("notes.bin");
+    std::fs::write(&p, vec![7u8; 1000]).unwrap();
+    b.take_events();
+    a.send_file(g, &p, false).await.unwrap();
+    b.sync().await.unwrap();
+    let seq = b
+        .take_events()
+        .into_iter()
+        .find_map(|e| match e {
+            Event::FileOffered { seq, .. } => Some(seq),
+            _ => None,
+        })
+        .expect("a file event");
+    let line = b.messages(g, 200).into_iter().find(|l| l.seq == seq);
+    assert!(
+        line.is_some_and(|l| l.text.contains("notes.bin")),
+        "no line at {seq}"
+    );
 }
 
 /// Clearing a room's messages also drops its files list and the keys to

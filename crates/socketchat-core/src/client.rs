@@ -470,6 +470,8 @@ pub enum Event {
     FileOffered {
         group: GroupId,
         file: crate::files::FileOffer,
+        /// The room line that says the file was sent.
+        seq: u64,
     },
     /// A message for an add-on arrived (and is stored).
     Extension {
@@ -867,6 +869,28 @@ fn key_of(b: &[u8]) -> Option<Key> {
 
 fn mls_err(e: impl std::fmt::Display) -> CoreError {
     CoreError::Mls(e.to_string())
+}
+
+/// The server's words for a file over its size limit, from
+/// `socketchat-server` `files::begin`. The protocol has no code for this
+/// refusal, only the sentence, so core reads the limit back out of it here
+/// and nowhere else.
+const SIZE_REFUSAL: (&str, &str) = ("this file is larger than this server's limit of ", " MB");
+
+/// A refused upload that was refused for its size, as
+/// [`CoreError::FileTooLarge`]; any other error as it is.
+fn size_refusal(e: CoreError) -> CoreError {
+    if let CoreError::Net(NetError::Refused(why)) = &e {
+        let (lead, tail) = SIZE_REFUSAL;
+        if let Some(limit_mb) = why
+            .strip_prefix(lead)
+            .and_then(|r| r.strip_suffix(tail))
+            .and_then(|n| n.parse().ok())
+        {
+            return CoreError::FileTooLarge { limit_mb };
+        }
+    }
+    e
 }
 
 fn too_large() -> CoreError {
@@ -3589,6 +3613,7 @@ impl Client {
                 self.emit(Event::FileOffered {
                     group: gid,
                     file: offer,
+                    seq,
                 });
             }
             AppMsg::IsDm => {
@@ -5909,7 +5934,8 @@ impl Client {
         };
         let Response::File(id) = self
             .request(server_id, Request::FileBegin { group: gid, size })
-            .await?
+            .await
+            .map_err(size_refusal)?
         else {
             return Err(CoreError::Net(NetError::Unexpected("no file ID".into())));
         };
@@ -5957,13 +5983,27 @@ impl Client {
             nonce_prefix: prefix,
         };
         let seq = self.send_app(gid, &AppMsg::File(offer.clone())).await?;
+        // The offer is in the room now, so a failure to keep this app's own
+        // line for it is a warning, never an error that would say it was
+        // not sent.
         let me = self.my_group_key(gid);
         let now = self.now();
-        self.store.add_file(&gid, &offer, me.as_ref(), now, seq)?;
         let text = format!("You sent {} ({})", offer.name, human_size(size));
-        self.store
-            .add_message(&gid, seq, me.as_ref(), kind::FILE, &text, now)?;
-        self.store.set_seen_seq(&gid, seq)?;
+        let kept = self
+            .store
+            .add_file(&gid, &offer, me.as_ref(), now, seq)
+            .and_then(|()| {
+                self.store
+                    .add_message(&gid, seq, me.as_ref(), kind::FILE, &text, now)
+            })
+            .and_then(|()| self.store.set_seen_seq(&gid, seq));
+        if let Err(e) = kept {
+            self.emit(Event::Warning(format!(
+                "Your file {} was sent in {}, but this app could not save its own copy of the line: {e}",
+                offer.name,
+                self.label(&gid)
+            )));
+        }
         Ok(offer)
     }
 
@@ -6836,5 +6876,38 @@ mod save_tests {
             "Bo sent my plan.txt (3 bytes). Type /save \"my plan.txt\":2 to save it to Downloads."
         );
         assert_eq!(&text[at], "/save \"my plan.txt\":2");
+    }
+}
+
+#[cfg(test)]
+mod size_refusal_tests {
+    use super::size_refusal;
+    use crate::net::NetError;
+    use crate::CoreError;
+
+    fn refused(why: &str) -> CoreError {
+        size_refusal(CoreError::Net(NetError::Refused(why.into())))
+    }
+
+    #[test]
+    fn only_the_size_sentence_becomes_file_too_large() {
+        assert!(matches!(
+            refused("this file is larger than this server's limit of 250 MB"),
+            CoreError::FileTooLarge { limit_mb: 250 }
+        ));
+        for other in [
+            "you are not a member of this group",
+            "this file is larger than this server's limit of lots MB",
+            "this file is larger than this server's limit of 1 MB, sorry",
+        ] {
+            assert!(
+                matches!(refused(other), CoreError::Net(NetError::Refused(_))),
+                "{other}"
+            );
+        }
+        assert!(matches!(
+            size_refusal(CoreError::Net(NetError::Disconnected)),
+            CoreError::Net(NetError::Disconnected)
+        ));
     }
 }
