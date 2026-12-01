@@ -921,7 +921,7 @@ impl Screen {
     /// Sends `text` to room `g`, or gives it back to the message box.
     async fn send_text(&mut self, g: GroupId, text: String) -> Result<(), String> {
         match self.client.send_text(g, &text).await {
-            Ok(SendOutcome::Sent) => Ok(()),
+            Ok(SendOutcome::Sent { .. }) => Ok(()),
             // Kept here and sent on its own once the room allows it.
             Ok(SendOutcome::Held { wait_secs }) => {
                 self.app.status = Some(held_line(wait_secs));

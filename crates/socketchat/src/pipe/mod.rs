@@ -356,7 +356,19 @@ async fn send(
         ));
     }
     match c.send_text(gid, text).await {
-        Ok(SendOutcome::Sent) => {}
+        // The seq the server gave, not the newest stored line: the
+        // profile's own copy may not have been written.
+        Ok(SendOutcome::Sent { seq: Some(seq) }) => Ok(Out::Sent {
+            id,
+            group: group_name(c, gid),
+            seq,
+        }),
+        Ok(SendOutcome::Sent { seq: None }) => Ok(failed(
+            id,
+            "send",
+            ErrorCode::Failed,
+            "There is no text to send.",
+        )),
         Ok(SendOutcome::Held { .. }) => {
             let mut end = None;
             while c.held(gid) > 0 {
@@ -376,7 +388,7 @@ async fn send(
                     ));
                 }
             }
-            return Ok(match end {
+            Ok(match end {
                 Some(HeldEnd::Posted { seq }) => Out::Sent {
                     id,
                     group: group_name(c, gid),
@@ -390,7 +402,7 @@ async fn send(
                 ),
                 Some(HeldEnd::NotSent(why)) => not_sent(id, &why),
                 Some(HeldEnd::Unknown) | None => outcome_unknown(id),
-            });
+            })
         }
         Err(e) => {
             // A command that finds the connection gone says so, as the next
@@ -403,14 +415,9 @@ async fn send(
             if post_outcome_unknown(&e) {
                 return Ok(outcome_unknown(id));
             }
-            return Ok(failed(id, "send", ErrorCode::Failed, &Fail::from(e).1));
+            Ok(failed(id, "send", ErrorCode::Failed, &Fail::from(e).1))
         }
     }
-    Ok(Out::Sent {
-        id,
-        group: group_name(c, gid),
-        seq: c.messages(gid, 1).last().map_or(0, |l| l.seq),
-    })
 }
 
 /// What a line on stdin asks the loop to do next.

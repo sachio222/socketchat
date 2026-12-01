@@ -427,6 +427,9 @@ pub struct Store {
     /// The next checkpoint reports a busy log, for tests.
     #[cfg(feature = "test-hooks")]
     busy_next_checkpoint: std::cell::Cell<bool>,
+    /// The next message write fails, for tests.
+    #[cfg(feature = "test-hooks")]
+    fail_next_message_write: std::cell::Cell<bool>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -768,6 +771,8 @@ impl Store {
                 notes: report.lines(dir),
                 #[cfg(feature = "test-hooks")]
                 busy_next_checkpoint: std::cell::Cell::new(false),
+                #[cfg(feature = "test-hooks")]
+                fail_next_message_write: std::cell::Cell::new(false),
             },
             p,
         ))
@@ -811,6 +816,8 @@ impl Store {
                 notes: report.lines(dir),
                 #[cfg(feature = "test-hooks")]
                 busy_next_checkpoint: std::cell::Cell::new(false),
+                #[cfg(feature = "test-hooks")]
+                fail_next_message_write: std::cell::Cell::new(false),
             },
             p,
         ))
@@ -1752,6 +1759,12 @@ impl Store {
         body: &str,
         sent_unix: u64,
     ) -> Result<(), CoreError> {
+        // A real write error, from a table that is not there.
+        #[cfg(feature = "test-hooks")]
+        if self.fail_next_message_write.take() {
+            self.conn
+                .execute("INSERT INTO no_such_table VALUES (1)", [])?;
+        }
         self.conn.execute(
             "INSERT OR REPLACE INTO messages (group_id, seq, sender_group_key, kind, body, sent_unix)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2175,6 +2188,12 @@ impl Store {
     #[cfg(feature = "test-hooks")]
     pub fn test_busy_next_checkpoint(&self) {
         self.busy_next_checkpoint.set(true);
+    }
+
+    /// Makes the next [`Store::add_message`] fail, as a full disk would.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_fail_next_message_write(&self) {
+        self.fail_next_message_write.set(true);
     }
 
     /// Whether a room has an `ended_rooms` row.

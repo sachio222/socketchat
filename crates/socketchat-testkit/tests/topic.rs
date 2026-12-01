@@ -260,7 +260,10 @@ async fn a_held_topic_is_not_encrypted_while_held() {
     settle(&mut [&mut a, &mut b, &mut c]).await;
     s.handle.advance_clock(601);
     b.advance_clock(601);
-    assert_eq!(b.send_text(g, "first").await.unwrap(), SendOutcome::Sent);
+    assert!(matches!(
+        b.send_text(g, "first").await.unwrap(),
+        SendOutcome::Sent { seq: Some(_) }
+    ));
     let before = b.test_encrypted();
     let e = b.set_topic(g, "Too soon").await.unwrap_err();
     assert!(
@@ -364,10 +367,10 @@ async fn an_app_up_to_0_5_1_in_the_room_keeps_working() {
     settle(&mut [&mut a, &mut b]).await;
     assert_eq!(b.topic(g), None);
     assert!(warnings(&drain(&mut b).await).is_empty());
-    assert_eq!(
+    assert!(matches!(
         b.send_text(g, "still here").await.unwrap(),
-        SendOutcome::Sent
-    );
+        SendOutcome::Sent { seq: Some(_) }
+    ));
     a.sync().await.unwrap();
     assert!(a
         .messages(g, 50)

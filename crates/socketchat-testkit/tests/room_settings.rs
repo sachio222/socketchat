@@ -503,6 +503,66 @@ fn only_a_post_that_went_out_has_an_unknown_outcome() {
     ))));
 }
 
+/// A held text the server took is reported posted, with the seq the
+/// server gave, even when this app cannot write its own copy; the write
+/// failure is a separate warning.
+#[tokio::test]
+async fn a_held_text_the_server_took_is_posted_though_its_copy_was_not_saved() {
+    let (s, g, mut a, mut b) = tight_pair().await;
+    drain(&mut b).await;
+    assert!(matches!(
+        b.send_text(g, "one").await.unwrap(),
+        SendOutcome::Held { .. }
+    ));
+    s.handle.advance_clock(60);
+    b.advance_clock(60);
+    b.test_fail_next_message_write();
+    b.sync().await.unwrap();
+    let events = drain(&mut b).await;
+    let got = ends(&events, g);
+    assert!(
+        matches!(got.as_slice(), [HeldEnd::Posted { seq }] if *seq > 0),
+        "{got:?}"
+    );
+    let w = warnings(&events);
+    assert!(
+        w.iter()
+            .any(|w| w.contains("was sent") && w.contains("could not save")),
+        "{w:?}"
+    );
+    assert_eq!(b.held(g), 0);
+    a.sync().await.unwrap();
+    assert_eq!(texts(&a, g), vec!["Bo: one"]);
+    let HeldEnd::Posted { seq } = got[0] else {
+        unreachable!()
+    };
+    let line = a.messages(g, 200).into_iter().find(|l| l.text == "one");
+    assert_eq!(line.map(|l| l.seq), Some(seq));
+}
+
+/// The same for a text that goes at once: it is reported sent, with its
+/// seq, and the failed write is a warning, not an error.
+#[tokio::test]
+async fn a_text_the_server_took_is_sent_though_its_copy_was_not_saved() {
+    let (_s, g, mut a, mut b) = tight_pair().await;
+    drain(&mut a).await;
+    a.test_fail_next_message_write();
+    let r = a.send_text(g, "hello").await;
+    let Ok(SendOutcome::Sent { seq: Some(seq) }) = r else {
+        panic!("{r:?}")
+    };
+    let w = warnings(&drain(&mut a).await);
+    assert!(
+        w.iter()
+            .any(|w| w.contains("was sent") && w.contains("could not save")),
+        "{w:?}"
+    );
+    b.sync().await.unwrap();
+    assert_eq!(texts(&b, g), vec!["Ada: hello"]);
+    let line = b.messages(g, 200).into_iter().find(|l| l.text == "hello");
+    assert_eq!(line.map(|l| l.seq), Some(seq));
+}
+
 /// A message typed while others wait goes behind them, never ahead.
 #[tokio::test]
 async fn a_new_message_waits_behind_held_ones() {
@@ -516,7 +576,7 @@ async fn a_new_message_waits_behind_held_ones() {
     // The server would take it now, but "one" goes first.
     assert!(matches!(
         b.send_text(g, "two").await.unwrap(),
-        SendOutcome::Sent
+        SendOutcome::Sent { seq: Some(_) }
     ));
     assert_eq!(texts(&b, g), vec!["Bo: one", "Bo: two"]);
 }
@@ -551,10 +611,10 @@ async fn an_admin_brings_several_people_in_at_once() {
     settle(&mut all).await;
     assert_eq!(a.members(g).len(), 5);
     for _ in 0..12 {
-        assert_eq!(
+        assert!(matches!(
             a.send_text(g, "admin talking").await.unwrap(),
-            SendOutcome::Sent
-        );
+            SendOutcome::Sent { seq: Some(_) }
+        ));
     }
 }
 
@@ -575,7 +635,7 @@ async fn slow_mode_holds_members_quietly() {
     b.advance_clock(31);
     assert!(matches!(
         b.send_text(g, "first").await.unwrap(),
-        SendOutcome::Sent
+        SendOutcome::Sent { seq: Some(_) }
     ));
     let r = b.send_text(g, "second").await.unwrap();
     let SendOutcome::Held { wait_secs } = r else {
@@ -584,7 +644,7 @@ async fn slow_mode_holds_members_quietly() {
     assert!((29..=30).contains(&wait_secs), "{wait_secs}");
     assert!(matches!(
         a.send_text(g, "admins are not held").await.unwrap(),
-        SendOutcome::Sent
+        SendOutcome::Sent { seq: Some(_) }
     ));
     s.handle.advance_clock(30);
     b.advance_clock(30);

@@ -371,8 +371,9 @@ pub struct RoomDetails {
 /// What became of a text sent with [`Client::send_text`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendOutcome {
-    /// It went out.
-    Sent,
+    /// It went out, at `seq` in the room's log. `None` only for a blank
+    /// text, which has nothing to send.
+    Sent { seq: Option<u64> },
     /// The room limits fast posting: this app holds it and sends it, in
     /// order, after about `wait_secs`, on a later sync.
     Held { wait_secs: u64 },
@@ -4405,7 +4406,7 @@ impl Client {
     pub async fn send_text(&mut self, gid: GroupId, text: &str) -> Result<SendOutcome, CoreError> {
         let text = crate::sanitize::clean_text(text);
         if text.trim().is_empty() {
-            return Ok(SendOutcome::Sent);
+            return Ok(SendOutcome::Sent { seq: None });
         }
         let server_id = self.server_of(&gid)?;
         if self.held.iter().any(|h| h.gid == gid) {
@@ -4431,7 +4432,7 @@ impl Client {
             });
         }
         match self.post_text(gid, &text).await {
-            Ok(_) => Ok(SendOutcome::Sent),
+            Ok(seq) => Ok(SendOutcome::Sent { seq: Some(seq) }),
             Err(CoreError::Net(NetError::SlowDown { retry_after_ms })) => {
                 let wait_secs = crate::net::wait_secs(retry_after_ms);
                 let due_unix = self.now() + wait_secs;
@@ -4584,7 +4585,9 @@ impl Client {
         Ok(())
     }
 
-    /// Posts a text and records it as sent.
+    /// Posts a text and records it as sent. Once the server has given it a
+    /// seq the text is in the room, so a failure to keep this app's own
+    /// copy is a warning, never an error that would say it was not sent.
     async fn post_text(&mut self, gid: GroupId, text: &str) -> Result<u64, CoreError> {
         let text = text.to_string();
         // A message can go out while a commit waits to be confirmed.
@@ -4596,9 +4599,18 @@ impl Client {
             .await?;
         let me = self.my_group_key(gid);
         let now = self.now();
-        self.store
-            .add_message(&gid, seq, me.as_ref(), kind::TEXT, &text, now)?;
-        self.store.set_seen_seq(&gid, seq)?;
+        let kept = self
+            .store
+            .add_message(&gid, seq, me.as_ref(), kind::TEXT, &text, now)
+            .and_then(|()| self.store.set_seen_seq(&gid, seq));
+        if let Err(e) = kept {
+            let short: String = text.chars().take(40).collect();
+            let more = if text.chars().count() > 40 { "..." } else { "" };
+            self.emit(Event::Warning(format!(
+                "Your message \"{short}{more}\" was sent in {}, but this app could not save its own copy: {e}",
+                self.label(&gid)
+            )));
+        }
         Ok(seq)
     }
 
@@ -6198,6 +6210,11 @@ impl Client {
     /// Makes the next checkpoint of the profile's log find it busy.
     pub fn test_busy_next_checkpoint(&self) {
         self.store.test_busy_next_checkpoint();
+    }
+
+    /// Makes the next write of a message to the profile fail.
+    pub fn test_fail_next_message_write(&self) {
+        self.store.test_fail_next_message_write();
     }
 
     /// Makes the next close this app finishes stop right after it posts

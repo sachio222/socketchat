@@ -32,7 +32,10 @@ async fn bo_held_and_owing(s: &TestServer) -> (GroupId, TestClient, TestClient, 
     settle(&mut [&mut a, &mut b]).await;
     s.handle.advance_clock(601);
     b.advance_clock(601);
-    assert_eq!(b.send_text(g, "first").await.unwrap(), SendOutcome::Sent);
+    assert!(matches!(
+        b.send_text(g, "first").await.unwrap(),
+        SendOutcome::Sent { seq: Some(_) }
+    ));
     let mut c = TestClient::new(s, "Cy").await;
     c.join(&a.invite(Some(g), false).await.unwrap().0)
         .await
@@ -134,7 +137,10 @@ async fn a_held_text_is_not_sent_to_a_changed_room() {
     settle(&mut [&mut a, &mut b]).await;
     s.handle.advance_clock(61);
     b.advance_clock(61);
-    assert_eq!(b.send_text(g, "one").await.unwrap(), SendOutcome::Sent);
+    assert!(matches!(
+        b.send_text(g, "one").await.unwrap(),
+        SendOutcome::Sent { seq: Some(_) }
+    ));
     assert!(matches!(
         b.send_text(g, "only for Ada").await.unwrap(),
         SendOutcome::Held { .. }
