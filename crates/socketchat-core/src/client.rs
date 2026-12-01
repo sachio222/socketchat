@@ -4505,6 +4505,18 @@ impl Client {
             .collect()
     }
 
+    /// Every stored line of a room, live or ended, after its seen mark,
+    /// oldest first: what nobody has read yet.
+    pub fn unseen_lines(&self, gid: GroupId) -> Vec<ChatLine> {
+        let after = self.store.seen_mark(&gid).unwrap_or(0);
+        self.store
+            .messages_after(&gid, after, i64::MAX as usize)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| self.chat_line(&gid, m))
+            .collect()
+    }
+
     pub fn messages(&self, gid: GroupId, limit: usize) -> Vec<ChatLine> {
         self.store
             .messages(&gid, limit)

@@ -88,7 +88,7 @@ Events that answer a command repeat its `id` when it had one. Later versions may
 | `closed` | `group` | A room this profile was in is gone: it closed, or this profile was removed. Its messages are then deleted from this computer, as every other `socketchat` command deletes them. |
 | `error` | `id`, `op`, `code`, `text` | A command or the connection failed. `id` and `op` are present when the command had them. |
 
-A `message` or `file` event prints once. After it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While a server cannot be reached, `pipe` keeps reading commands, rooms on your other servers keep arriving at once, and `pipe` tries that server again every second without holding anything else up.
+When `pipe` starts, it first prints every message and file that reached the profile and has not been read, room by room and oldest first, including any the chat screen or `socketchat sync` fetched. Only then does it read commands. A `message` or `file` event prints once: after it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While a server cannot be reached, `pipe` keeps reading commands, rooms on your other servers keep arriving at once, and `pipe` tries that server again every second without holding anything else up.
 
 ## Errors
 

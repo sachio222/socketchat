@@ -13,16 +13,22 @@ use super::protocol::Out;
 use super::roster::Roster;
 use crate::{group_name, Fail};
 
-/// The events the client kept, as events to print, and for each message
-/// among them its room and `seq`, to mark read once it is printed. The
-/// third list is the rooms that ended. A new room and a new name print
-/// before everything else in the batch, so every event after them uses
-/// the room's current name.
-fn outs(
-    c: &Client,
-    roster: &mut Roster,
-    events: Vec<Event>,
-) -> (Vec<Out>, Vec<(GroupId, u64)>, Vec<GroupId>) {
+/// The client's events as lines to print.
+struct Outs {
+    /// New rooms and new names, which print before everything else in the
+    /// batch, so every event after them uses the room's current name.
+    first: Vec<Out>,
+    /// The rest, in the order they came.
+    rest: Vec<Out>,
+    /// For each message and file among them, its room and `seq`, to mark
+    /// read once it is printed.
+    read: Vec<(GroupId, u64)>,
+    /// The rooms that ended.
+    closed: Vec<GroupId>,
+}
+
+/// The events the client kept, as lines to print.
+fn outs(c: &Client, roster: &mut Roster, events: Vec<Event>) -> Outs {
     let mut closed: Vec<GroupId> = Vec::new();
     let mut first = Vec::new();
     let mut outs = Vec::new();
@@ -120,8 +126,12 @@ fn outs(
             _ => {}
         }
     }
-    first.append(&mut outs);
-    (first, read, closed)
+    Outs {
+        first,
+        rest: outs,
+        read,
+        closed,
+    }
 }
 
 /// Who offered `file` in room `gid`, as the profile names them.
@@ -155,11 +165,41 @@ fn room_name(name: &str) -> String {
 /// printed, since every line the pipe prints for it came before, and its
 /// history is deleted then, as the other commands delete it.
 pub(super) fn print(c: &mut Client, roster: &mut Roster, events: Vec<Event>) -> Result<(), Fail> {
+    print_with(c, roster, events, false)
+}
+
+/// [`print`], with the catch-up when `catch_up` is set: the stored lines
+/// nobody has read go out after any new room and before everything else.
+fn print_with(
+    c: &mut Client,
+    roster: &mut Roster,
+    events: Vec<Event>,
+    catch_up: bool,
+) -> Result<(), Fail> {
     for out in roster.links.update(c) {
         emit(&out)?;
     }
-    let (outs, read, closed) = outs(c, roster, events);
-    for out in outs {
+    let Outs {
+        first,
+        rest,
+        mut read,
+        mut closed,
+    } = outs(c, roster, events);
+    for out in first {
+        emit(&out)?;
+    }
+    if catch_up {
+        // A room that ended while nobody listened says so after its lines.
+        for gid in unread(c, &mut read)? {
+            if !closed.contains(&gid) {
+                emit(&Out::Closed {
+                    group: group_name(c, gid),
+                })?;
+                closed.push(gid);
+            }
+        }
+    }
+    for out in rest {
         emit(&out)?;
     }
     for (gid, seq) in read {
@@ -208,4 +248,68 @@ pub(super) fn purge(c: &mut Client) -> Result<(), Fail> {
 pub(super) fn announce(c: &mut Client, roster: &mut Roster) -> Result<(), Fail> {
     let events = c.take_events();
     print(c, roster, events)
+}
+
+/// Prints, after the first sync, what came while nobody listened: every
+/// message and file each room holds that nobody has read, in `seq` order,
+/// whether the first sync fetched it or something earlier did (the chat
+/// screen, `socketchat sync`, or a pipe stopped before it printed). Each
+/// line prints once, and is marked read only once it has printed.
+pub(super) fn catch_up(c: &mut Client, roster: &mut Roster) -> Result<(), Fail> {
+    // The first sync's messages and files are stored and unread: the
+    // catch-up prints them with the rest, in order, and only once.
+    let events = c
+        .take_events()
+        .into_iter()
+        .filter(|e| !matches!(e, Event::Message { .. } | Event::FileOffered { .. }))
+        .collect();
+    print_with(c, roster, events, true)
+}
+
+/// Prints the unread messages and files of every room, oldest first in
+/// each, adding each to `read`. Gives the rooms that had already ended
+/// and had lines to print, so `closed` can follow them. A room's own
+/// lines and its notices are left out, as the live events leave them out.
+fn unread(c: &Client, read: &mut Vec<(GroupId, u64)>) -> Result<Vec<GroupId>, Fail> {
+    let mut ended = Vec::new();
+    for g in c.groups() {
+        let me = c.my_group_key(g.id);
+        let mut printed = false;
+        for line in c.unseen_lines(g.id) {
+            let mine = line.sender_key.is_some() && line.sender_key == me;
+            let out = match line.file {
+                _ if mine || line.topic => None,
+                Some(fid) if line.notice => c
+                    .shared_files(g.id)
+                    .into_iter()
+                    .find(|f| f.offer.id == fid)
+                    .map(|f| Out::File {
+                        group: group_name(c, g.id),
+                        from: clean_name(&f.from),
+                        file: hex(&f.offer.id.0),
+                        name: clean_text(&f.offer.name),
+                        size: f.offer.size,
+                        mime: clean_text(&f.offer.mime),
+                    }),
+                None if !line.notice => Some(Out::Message {
+                    group: group_name(c, g.id),
+                    from: clean_name(&line.sender),
+                    text: clean_text(&line.text),
+                    at: i64::try_from(line.sent_unix).unwrap_or(i64::MAX),
+                    seq: line.seq,
+                    notice: false,
+                }),
+                _ => None,
+            };
+            if let Some(out) = out {
+                emit(&out)?;
+                read.push((g.id, line.seq));
+                printed = true;
+            }
+        }
+        if printed && g.left {
+            ended.push(g.id);
+        }
+    }
+    Ok(ended)
 }

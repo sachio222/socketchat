@@ -584,7 +584,7 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
             clean_text(&Fail::from(e).1),
         ))?;
     }
-    announce(&mut c, &mut roster)?;
+    events::catch_up(&mut c, &mut roster)?;
     loop {
         // A server that is down is tried again apart from the loop, so the
         // rooms on the others stay on push meanwhile.

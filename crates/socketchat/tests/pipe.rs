@@ -1458,3 +1458,45 @@ fn pipe_reports_a_new_room_and_its_changes() {
     let m = p.wait_for("message", SECS);
     assert_eq!(m["group"], "Readers", "{m}");
 }
+
+#[test]
+fn pipe_prints_lines_stored_but_unread_once_at_start() {
+    let (_s, home, ada, bo) = demo_room();
+    // Bo writes and sends a file while Ada's pipe is not running.
+    let mut pb = PipeProc::start(&bo);
+    pb.wait_for("ready", SECS);
+    pb.send(r#"{"op":"send","group":"Demo","text":"while you were away"}"#);
+    pb.wait_for("sent", SECS);
+    let (path, _) = random_file(home.path(), "notes.bin", 1000);
+    pb.send(&send_file_line("f", &path));
+    let file = pb.wait_for("sent_file", SECS)["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    pb.send(r#"{"op":"quit"}"#);
+    pb.exit(Duration::from_secs(5));
+    // `sync` stores both lines in Ada's profile and marks neither read.
+    let o = run(&ada, &["sync"]);
+    assert!(out(&o).contains("bo: while you were away"), "{}", out(&o));
+    let mut p = PipeProc::start(&ada);
+    assert_eq!(p.next_event(SECS)["ev"], "ready");
+    p.send(r#"{"op":"status","id":"s","group":"Demo"}"#);
+    let m = p.next_event(SECS);
+    assert_eq!(m["ev"], "message", "{m}");
+    assert_eq!(m["from"], "bo", "{m}");
+    assert_eq!(m["text"], "while you were away", "{m}");
+    let f = p.next_event(SECS);
+    assert_eq!(f["ev"], "file", "{f}");
+    assert_eq!(f["file"], file.as_str(), "{f}");
+    assert_eq!(f["name"], "notes.bin", "{f}");
+    assert_eq!(p.next_event(SECS)["id"], "s", "the answer comes after");
+    p.send(r#"{"op":"quit"}"#);
+    p.exit(Duration::from_secs(5));
+    // A second start prints neither again.
+    let mut again = PipeProc::start(&ada);
+    again.wait_for("ready", SECS);
+    assert_eq!(count_for(&mut again, "message", 2), 0, "printed again");
+    again.send(r#"{"op":"status","id":"s","group":"Demo"}"#);
+    let e = again.next_event(SECS);
+    assert_eq!(e["id"], "s", "nothing before the answer: {e}");
+}
