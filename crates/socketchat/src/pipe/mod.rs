@@ -1,3 +1,456 @@
 //! `socketchat pipe`: JSON lines in on stdin, JSON lines out on stdout.
+//!
+//! The profile opens once and stays connected. One command per line comes in
+//! on stdin; each is answered with one event on stdout, in the order the
+//! commands came. Events nobody asked for, such as a message from someone
+//! else, print as soon as the server pushes them.
 
 pub mod protocol;
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::time::Duration;
+
+use socketchat_core::client::{Client, Event, SendOutcome};
+use socketchat_core::sanitize::{clean_name, clean_text};
+use socketchat_proto::msg::{GroupId, Key};
+
+use crate::{group_by_name, group_name, Fail};
+use protocol::{parse, Command, ErrorCode, Out};
+
+/// How long the loop waits for the server before it syncs anyway. A push
+/// ends the wait at once, so a quiet room costs nothing.
+const IDLE_PIPE: Duration = Duration::from_secs(60);
+
+/// The longest command line read, in bytes. A longer line is discarded as it
+/// arrives and answered with `bad-json`, so memory stays bounded.
+const MAX_LINE: usize = 2 * 1024 * 1024;
+
+/// What the reader thread hands the loop.
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    /// One line, without its newline.
+    Line(Vec<u8>),
+    /// A line over the cap, which was dropped.
+    TooLong,
+}
+
+/// Reads `r` a line at a time and gives each to `give`, which says whether
+/// to go on. A line over `cap` bytes is dropped as it is read, never held.
+fn split_lines<R: BufRead>(mut r: R, cap: usize, mut give: impl FnMut(Input) -> bool) {
+    let mut line = Vec::new();
+    let mut over = false;
+    loop {
+        let chunk = match r.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        if chunk.is_empty() {
+            // The input ended; a last line may have had no newline.
+            if over {
+                give(Input::TooLong);
+            } else if !line.is_empty() {
+                give(Input::Line(line));
+            }
+            return;
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let take = end.unwrap_or(chunk.len());
+        if !over {
+            if line.len() + take > cap {
+                over = true;
+                line = Vec::new();
+            } else {
+                line.extend_from_slice(&chunk[..take]);
+            }
+        }
+        r.consume(take + usize::from(end.is_some()));
+        if end.is_some() {
+            let item = if over {
+                Input::TooLong
+            } else {
+                Input::Line(std::mem::take(&mut line))
+            };
+            over = false;
+            if !give(item) {
+                return;
+            }
+        }
+    }
+}
+
+/// Prints one event as one line.
+fn emit(out: &Out) -> Result<(), Fail> {
+    let text = protocol::line(out);
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|e| Fail(1, format!("Could not write to standard output: {e}")))
+}
+
+/// Says why the profile did not open, as the one event a program reading
+/// stdout sees. The caller still ends with the failure's exit code.
+pub fn report_open_failure(text: &str) {
+    // The failure itself is what the caller reports next.
+    let _ = emit(&Out::error(None, None, ErrorCode::Failed, clean_text(text)));
+}
+
+/// One member of a room as the last sync left it.
+struct Seen {
+    key: Key,
+    name: String,
+    verified: bool,
+}
+
+/// Who is in each room, so a sync can say who came and who went.
+#[derive(Default)]
+struct Roster(HashMap<GroupId, Vec<Seen>>);
+
+impl Roster {
+    /// The members of every room this profile is in, other than itself.
+    fn members(c: &Client) -> HashMap<GroupId, Vec<Seen>> {
+        c.groups()
+            .into_iter()
+            .filter(|g| !g.left)
+            .map(|g| {
+                let people = c
+                    .members(g.id)
+                    .into_iter()
+                    .filter(|m| !m.me)
+                    .map(|m| Seen {
+                        key: m.key,
+                        name: clean_name(&m.name),
+                        verified: m.verified,
+                    })
+                    .collect();
+                (g.id, people)
+            })
+            .collect()
+    }
+
+    /// The rooms as they are now, with nothing reported.
+    fn of(c: &Client) -> Roster {
+        Roster(Roster::members(c))
+    }
+
+    /// `joined` and `left` events for what changed since the last call. A
+    /// room seen for the first time is taken as it is, with nothing
+    /// reported, and a room that is gone is dropped quietly.
+    fn update(&mut self, c: &Client) -> Vec<Out> {
+        let now = Roster::members(c);
+        let mut outs = Vec::new();
+        for (gid, people) in &now {
+            let Some(before) = self.0.get(gid) else {
+                continue;
+            };
+            let group = group_name(c, *gid);
+            for p in people
+                .iter()
+                .filter(|p| !before.iter().any(|b| b.key == p.key))
+            {
+                outs.push(Out::Joined {
+                    group: group.clone(),
+                    name: p.name.clone(),
+                    verified: p.verified,
+                });
+            }
+            for b in before
+                .iter()
+                .filter(|b| !people.iter().any(|p| p.key == b.key))
+            {
+                outs.push(Out::Left {
+                    group: group.clone(),
+                    name: b.name.clone(),
+                });
+            }
+        }
+        self.0 = now;
+        outs
+    }
+}
+
+/// The events the client kept, as events to print.
+fn outs(c: &Client, events: Vec<Event>) -> Vec<Out> {
+    let mut closed: Vec<GroupId> = Vec::new();
+    let mut outs = Vec::new();
+    for e in events {
+        match e {
+            Event::Message { group, line } => outs.push(Out::Message {
+                group: group_name(c, group),
+                from: clean_name(&line.sender),
+                text: clean_text(&line.text),
+                at: i64::try_from(line.sent_unix).unwrap_or(i64::MAX),
+                seq: line.seq,
+                notice: line.notice,
+            }),
+            Event::Warning(w) => outs.push(Out::Warning {
+                text: clean_text(&w),
+            }),
+            Event::Disconnected => outs.push(Out::Disconnected),
+            Event::Reconnected => outs.push(Out::Reconnected),
+            // A closed room is followed by `Left`; say it once.
+            Event::Closed { group, name, .. } => {
+                closed.push(group);
+                outs.push(Out::Closed {
+                    group: room_name(&name),
+                });
+            }
+            Event::Left { group, name } if !closed.contains(&group) => outs.push(Out::Closed {
+                group: room_name(&name),
+            }),
+            _ => {}
+        }
+    }
+    outs
+}
+
+/// A room's name for an event after the room is gone.
+fn room_name(name: &str) -> String {
+    let name = clean_name(name);
+    if name.is_empty() {
+        "a chat".into()
+    } else {
+        name
+    }
+}
+
+/// Prints what the client has kept, then who came and went.
+fn announce(c: &mut Client, roster: &mut Roster) -> Result<(), Fail> {
+    let events = c.take_events();
+    for out in outs(c, events) {
+        emit(&out)?;
+    }
+    for out in roster.update(c) {
+        emit(&out)?;
+    }
+    Ok(())
+}
+
+/// Syncs and prints what came in. A failed sync is an `error` event, not
+/// the end: the connection may come back. Returns whether a text held for
+/// `watch` was dropped, because the room's members changed while it waited.
+async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Result<bool, Fail> {
+    if let Err(e) = c.sync().await {
+        emit(&Out::error(
+            None,
+            None,
+            ErrorCode::Failed,
+            clean_text(&Fail::from(e).1),
+        ))?;
+    }
+    let dropped = c.take_events();
+    let not_sent = watch.is_some_and(|g| {
+        dropped
+            .iter()
+            .any(|e| matches!(e, Event::NotSent { group, .. } if *group == g))
+    });
+    for out in outs(c, dropped) {
+        emit(&out)?;
+    }
+    for out in roster.update(c) {
+        emit(&out)?;
+    }
+    Ok(not_sent)
+}
+
+/// An `error` event for a command, from the sentence the CLI would print.
+fn failed(id: Option<String>, op: &str, code: ErrorCode, text: &str) -> Out {
+    Out::error(id, Some(op), code, clean_text(text))
+}
+
+/// Sends a text. A room that limits fast posting holds it; this waits, as
+/// `socketchat send` does, until it has gone or is known not to.
+async fn send(
+    c: &mut Client,
+    roster: &mut Roster,
+    id: Option<String>,
+    group: &str,
+    text: &str,
+) -> Result<Out, Fail> {
+    let gid = match group_by_name(c, group) {
+        Ok(g) => g,
+        Err(Fail(_, msg)) => return Ok(failed(id, "send", ErrorCode::NoSuchGroup, &msg)),
+    };
+    if clean_text(text).trim().is_empty() {
+        return Ok(failed(
+            id,
+            "send",
+            ErrorCode::Failed,
+            "There is no text to send.",
+        ));
+    }
+    match c.send_text(gid, text).await {
+        Ok(SendOutcome::Sent) => {}
+        Ok(SendOutcome::Held { .. }) => {
+            while c.held(gid) > 0 {
+                c.wait(IDLE_PIPE).await;
+                if pump(c, roster, Some(gid)).await? {
+                    return Ok(failed(
+                        id,
+                        "send",
+                        ErrorCode::Failed,
+                        "Not sent, because the people in this room changed while it waited. Send it again if you still want to.",
+                    ));
+                }
+                if !c.connected() {
+                    return Ok(failed(
+                        id,
+                        "send",
+                        ErrorCode::Failed,
+                        "The connection to the server dropped before the message went. It was not sent.",
+                    ));
+                }
+            }
+        }
+        Err(e) => return Ok(failed(id, "send", ErrorCode::Failed, &Fail::from(e).1)),
+    }
+    Ok(Out::Sent {
+        id,
+        group: group_name(c, gid),
+        seq: c.messages(gid, 1).last().map_or(0, |l| l.seq),
+    })
+}
+
+/// What a line on stdin asks the loop to do next.
+enum Flow {
+    Go,
+    Quit,
+}
+
+/// Answers one line.
+async fn answer(c: &mut Client, roster: &mut Roster, input: Input) -> Result<Flow, Fail> {
+    let line = match input {
+        Input::Line(bytes) => match String::from_utf8(bytes) {
+            Ok(line) => line,
+            Err(_) => {
+                emit(&Out::error(
+                    None,
+                    None,
+                    ErrorCode::BadJson,
+                    "That line is not valid UTF-8.",
+                ))?;
+                return Ok(Flow::Go);
+            }
+        },
+        Input::TooLong => {
+            emit(&Out::error(
+                None,
+                None,
+                ErrorCode::BadJson,
+                "That line is longer than 2 MiB.",
+            ))?;
+            return Ok(Flow::Go);
+        }
+    };
+    if line.trim().is_empty() {
+        return Ok(Flow::Go);
+    }
+    let out = match parse(&line) {
+        Err(out) => out,
+        Ok(Command::Quit) => return Ok(Flow::Quit),
+        Ok(Command::Send { id, group, text }) => send(c, roster, id, &group, &text).await?,
+        // The other commands arrive with the file and room commands.
+        Ok(
+            Command::SendFile { id, .. }
+            | Command::Save { id, .. }
+            | Command::Invite { id, .. }
+            | Command::Status { id, .. }
+            | Command::Remove { id, .. },
+        ) => Out::error(
+            id,
+            None,
+            ErrorCode::Failed,
+            "That command is not available yet.",
+        ),
+    };
+    emit(&out)?;
+    // Whatever the command left behind, and anything that came in meanwhile,
+    // goes out now, not after the next wait.
+    announce(c, roster)?;
+    Ok(Flow::Go)
+}
+
+/// Runs the pipe until stdin closes or a `quit` command comes: 0 either way.
+pub async fn run(mut c: Client) -> Result<(), Fail> {
+    emit(&Out::Ready {
+        name: clean_name(c.display_name()),
+        version: env!("CARGO_PKG_VERSION").into(),
+    })?;
+    // Stdin is read on a thread of its own, so that waiting for a line never
+    // keeps the program from ending, and a long line never costs more than
+    // the cap.
+    let (tx, mut lines) = tokio::sync::mpsc::channel(16);
+    std::thread::spawn(move || {
+        split_lines(std::io::stdin().lock(), MAX_LINE, |i| {
+            tx.blocking_send(i).is_ok()
+        });
+    });
+    // The first sync connects, and picks up what came while nobody listened.
+    // Who is in each room at this point is not news.
+    let first = c.sync().await;
+    let mut roster = Roster::of(&c);
+    if let Err(e) = first {
+        emit(&Out::error(
+            None,
+            None,
+            ErrorCode::Failed,
+            clean_text(&Fail::from(e).1),
+        ))?;
+    }
+    announce(&mut c, &mut roster)?;
+    loop {
+        tokio::select! {
+            input = lines.recv() => {
+                let Some(input) = input else { return Ok(()) };
+                if let Flow::Quit = answer(&mut c, &mut roster, input).await? {
+                    return Ok(());
+                }
+            }
+            _ = c.wait(IDLE_PIPE) => {
+                pump(&mut c, &mut roster, None).await?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn idle_wait_lets_a_quiet_room_rest() {
+        assert!(IDLE_PIPE >= Duration::from_secs(60));
+    }
+
+    fn lines(bytes: &[u8], cap: usize) -> Vec<Input> {
+        let mut got = Vec::new();
+        split_lines(Cursor::new(bytes.to_vec()), cap, |i| {
+            got.push(i);
+            true
+        });
+        got
+    }
+
+    #[test]
+    fn lines_split_at_newlines_and_a_last_line_needs_no_newline() {
+        assert_eq!(
+            lines(b"ab\n\ncd", 10),
+            vec![
+                Input::Line(b"ab".to_vec()),
+                Input::Line(Vec::new()),
+                Input::Line(b"cd".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_over_the_cap_is_dropped_and_the_next_still_reads() {
+        assert_eq!(
+            lines(b"abcdefgh\nok\nzzzzzzzzzzzz", 4),
+            vec![Input::TooLong, Input::Line(b"ok".to_vec()), Input::TooLong]
+        );
+    }
+}

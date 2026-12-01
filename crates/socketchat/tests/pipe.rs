@@ -1,0 +1,282 @@
+//! `socketchat pipe` through the built program: JSON lines in, JSON lines out.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+mod common;
+
+use common::{bin, out, pass, run, server, server_invite, Server};
+
+/// A running `socketchat pipe`. Its stdout is read on a thread, so waiting
+/// for an event can time out.
+struct PipeProc {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+}
+
+impl PipeProc {
+    fn start(home: &Path) -> PipeProc {
+        let mut child = bin()
+            .arg("pipe")
+            .env("SOCKETCHAT_HOME", home)
+            .env("SOCKETCHAT_PASSPHRASE", pass())
+            .env("SOCKETCHAT_NAME", home.file_name().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        PipeProc {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    /// Writes one command line.
+    fn send(&mut self, json: &str) {
+        self.send_bytes(format!("{json}\n").as_bytes());
+    }
+
+    fn send_bytes(&mut self, bytes: &[u8]) {
+        let stdin = self.stdin.as_mut().expect("stdin is closed");
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Closes the pipe's stdin, as a page does when its tab closes.
+    fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// The next line the pipe printed, as JSON. Panics when none comes in
+    /// time, or when what came is not one JSON object.
+    fn next_event(&mut self, within: Duration) -> serde_json::Value {
+        match self.lines.recv_timeout(within) {
+            Ok(line) => {
+                let v: serde_json::Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line:?}"));
+                assert!(v.is_object(), "stdout line is not an object: {line:?}");
+                v
+            }
+            Err(RecvTimeoutError::Timeout) => panic!("no event within {within:?}"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the pipe closed its stdout"),
+        }
+    }
+
+    /// The next event whose `ev` is `ev`, skipping others, within `within`
+    /// of this call.
+    fn wait_for(&mut self, ev: &str, within: Duration) -> serde_json::Value {
+        let end = Instant::now() + within;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let v = self.next_event(left);
+            if v["ev"] == ev {
+                return v;
+            }
+        }
+    }
+
+    /// How the process ended; panics when it is still running after `within`.
+    fn exit(&mut self, within: Duration) -> ExitStatus {
+        let end = Instant::now() + within;
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s;
+            }
+            assert!(Instant::now() < end, "still running after {within:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether any line is waiting, without waiting for one.
+    fn has_output(&mut self) -> bool {
+        self.lines.recv_timeout(Duration::from_millis(100)).is_ok()
+    }
+}
+
+impl Drop for PipeProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const SECS: Duration = Duration::from_secs(10);
+
+/// Ada on a server, with no rooms. Her folder is named `ada`.
+fn ada_on_server() -> (Server, tempfile::TempDir, PathBuf) {
+    let s = server();
+    let home = tempfile::tempdir().unwrap();
+    let ada = home.path().join("ada");
+    let o = run(&ada, &["join", &server_invite(&s)]);
+    assert!(o.status.success(), "{}", out(&o));
+    (s, home, ada)
+}
+
+/// Ada and Bo in a room called Demo.
+fn demo_room() -> (Server, tempfile::TempDir, PathBuf, PathBuf) {
+    let (s, home, ada) = ada_on_server();
+    let bo = home.path().join("bo");
+    let o = run(&ada, &["new", "Demo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&ada, &["invite", "--group", "Demo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let link = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(run(&ada, &["sync"]).status.success());
+    let o = run(&bo, &["sync"]);
+    assert!(out(&o).contains("joined Demo"), "{}", out(&o));
+    (s, home, ada, bo)
+}
+
+#[test]
+fn pipe_starts_with_ready_naming_the_profile() {
+    let (_s, _home, ada) = ada_on_server();
+    let mut p = PipeProc::start(&ada);
+    let first = p.next_event(SECS);
+    assert_eq!(
+        first,
+        serde_json::json!({"ev":"ready","name":"ada","version":env!("CARGO_PKG_VERSION")})
+    );
+}
+
+#[test]
+fn pipe_send_reaches_the_room() {
+    let (_s, _home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"send","id":"1","group":"demo","text":"hello Bo"}"#);
+    let sent = p.wait_for("sent", SECS);
+    assert_eq!(sent["id"], "1");
+    assert_eq!(sent["group"], "Demo");
+    assert!(sent["seq"].as_u64().is_some(), "{sent}");
+    let o = run(&bo, &["log", "--group", "Demo"]);
+    assert!(out(&o).contains("ada: hello Bo"), "{}", out(&o));
+}
+
+#[test]
+fn pipe_reports_a_message_within_seconds_by_push() {
+    let (_s, _home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    // Let the pipe finish its first sync and settle into its long wait.
+    std::thread::sleep(Duration::from_secs(2));
+    let o = run(&bo, &["send", "--group", "Demo", "from Bo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let sent_at = Instant::now();
+    let m = p.wait_for("message", Duration::from_secs(3));
+    let took = sent_at.elapsed();
+    println!("message arrived {took:?} after Bo's command returned");
+    assert_eq!(m["from"], "bo", "{m}");
+    assert_eq!(m["text"], "from Bo", "{m}");
+    assert_eq!(m["group"], "Demo", "{m}");
+    assert_eq!(m["notice"], false, "{m}");
+    assert!(m["at"].as_i64().unwrap() > 0, "{m}");
+    assert!(m["seq"].as_u64().is_some(), "{m}");
+}
+
+#[test]
+fn pipe_survives_bad_lines() {
+    let (_s, _home, ada, _bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send("not json");
+    p.send(r#"{"op":"dance"}"#);
+    let mut long = vec![b'x'; 3 * 1024 * 1024];
+    long.push(b'\n');
+    p.send_bytes(&long);
+    p.send_bytes(b"\xff\xfe{\"op\":\"quit\"}\n");
+    for code in ["bad-json", "unknown-op", "bad-json", "bad-json"] {
+        let e = p.next_event(SECS);
+        assert_eq!(e["ev"], "error", "{e}");
+        assert_eq!(e["code"], code, "{e}");
+    }
+    p.send(r#"{"op":"send","id":"after","group":"demo","text":"still here"}"#);
+    let sent = p.wait_for("sent", SECS);
+    assert_eq!(sent["id"], "after");
+}
+
+#[test]
+fn pipe_answers_back_to_back_commands_in_order() {
+    let (_s, _home, ada, _bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send_bytes(
+        concat!(
+            r#"{"op":"send","id":"a","group":"demo","text":"one"}"#,
+            "\n",
+            r#"{"op":"send","id":"b","group":"demo","text":"two"}"#,
+            "\n"
+        )
+        .as_bytes(),
+    );
+    let first = p.wait_for("sent", SECS);
+    let second = p.wait_for("sent", SECS);
+    assert_eq!(first["id"], "a");
+    assert_eq!(second["id"], "b");
+    assert!(first["seq"].as_u64() < second["seq"].as_u64());
+}
+
+#[test]
+fn pipe_unknown_group_is_an_error_event() {
+    let (_s, _home, ada, _bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"send","id":"9","group":"nope","text":"x"}"#);
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["code"], "no-such-group", "{e}");
+    assert_eq!(e["id"], "9", "{e}");
+    assert_eq!(e["op"], "send", "{e}");
+    assert!(e["text"].as_str().unwrap().contains("nope"), "{e}");
+}
+
+#[test]
+fn pipe_exits_zero_on_eof_and_on_quit() {
+    let (_s, _home, ada) = ada_on_server();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.close_stdin();
+    assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
+
+    let mut q = PipeProc::start(&ada);
+    q.wait_for("ready", SECS);
+    q.send(r#"{"op":"quit"}"#);
+    assert_eq!(q.exit(Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn pipe_exits_one_when_the_profile_is_open_elsewhere() {
+    let (_s, _home, ada) = ada_on_server();
+    let mut first = PipeProc::start(&ada);
+    first.wait_for("ready", SECS);
+    let mut second = PipeProc::start(&ada);
+    let e = second.next_event(SECS);
+    assert_eq!(e["ev"], "error", "{e}");
+    assert_eq!(e["code"], "failed", "{e}");
+    assert!(
+        e["text"]
+            .as_str()
+            .unwrap()
+            .contains("Socketchat is already open on this profile."),
+        "{e}"
+    );
+    assert_eq!(second.exit(Duration::from_secs(5)).code(), Some(1));
+    assert!(!second.has_output(), "more output after the error");
+}

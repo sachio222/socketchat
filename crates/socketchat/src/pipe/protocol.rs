@@ -55,6 +55,8 @@ const OPS: [&str; 7] = [
 ];
 
 /// Why a command failed.
+// The file and room commands that use the rest of these arrive in a later change.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorCode {
@@ -88,6 +90,8 @@ pub struct MemberStatus {
 }
 
 /// An event written to stdout. Events that answer a command echo its `id`.
+// The file and room commands that use the rest of these arrive in a later change.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Out {
@@ -320,6 +324,49 @@ mod tests {
         assert_eq!(
             line(&e),
             "{\"ev\":\"error\",\"id\":\"9\",\"op\":\"save\",\"code\":\"no-such-file\",\"text\":\"No file with that id.\"}\n"
+        );
+    }
+
+    #[test]
+    fn unknown_op_keeps_the_id() {
+        let out = parse(r#"{"op":"dance","id":"3"}"#).unwrap_err();
+        let value: serde_json::Value = serde_json::from_str(&line(&out)).unwrap();
+        assert_eq!(value["code"], "unknown-op");
+        assert_eq!(value["id"], "3");
+    }
+
+    #[test]
+    fn a_line_that_is_not_an_object_is_bad_json() {
+        assert_eq!(code(parse("[1]")), "bad-json");
+    }
+
+    #[test]
+    fn status_and_message_events_use_the_documented_field_names() {
+        assert_eq!(
+            line(&Out::Status {
+                id: Some("2".into()),
+                group: "Demo".into(),
+                suite: "MLS_128".into(),
+                post_quantum: false,
+                members: vec![MemberStatus {
+                    name: "ada".into(),
+                    verified: true,
+                    admin: true,
+                    you: true
+                }],
+            }),
+            "{\"ev\":\"status\",\"id\":\"2\",\"group\":\"Demo\",\"suite\":\"MLS_128\",\"post_quantum\":false,\"members\":[{\"name\":\"ada\",\"verified\":true,\"admin\":true,\"you\":true}]}\n"
+        );
+        assert_eq!(
+            line(&Out::Message {
+                group: "Demo".into(),
+                from: "bo".into(),
+                text: "hi".into(),
+                at: 1700000000,
+                seq: 5,
+                notice: false
+            }),
+            "{\"ev\":\"message\",\"group\":\"Demo\",\"from\":\"bo\",\"text\":\"hi\",\"at\":1700000000,\"seq\":5,\"notice\":false}\n"
         );
     }
 }

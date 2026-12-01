@@ -25,8 +25,6 @@ use socketchat_tui::app::{
     update_status, AppStatus,
 };
 
-// The pipe loop that uses these types arrives in a later change.
-#[allow(dead_code)]
 mod pipe;
 
 #[derive(Parser)]
@@ -123,6 +121,8 @@ enum Cmd {
     },
     /// Fetch everything new and print what happened (for scripts).
     Sync,
+    /// Stay connected and exchange JSON lines on stdin and stdout (for programs, such as a web page or an agent).
+    Pipe,
     /// Print the server and the connection to it, your name, a room and
     /// the app's settings, one fact a line.
     Status {
@@ -791,7 +791,7 @@ async fn profile_command(c: &mut Client, cmd: Cmd) -> Result<(), Fail> {
             Ok(())
         }
         // main_inner and main run these.
-        Cmd::Server { .. } | Cmd::Join { .. } | Cmd::Update => Ok(()),
+        Cmd::Server { .. } | Cmd::Join { .. } | Cmd::Pipe | Cmd::Update => Ok(()),
     }
 }
 
@@ -906,6 +906,17 @@ async fn main_inner(cli: Cli) -> Result<(), Fail> {
             let done = profile_command(&mut c, cmd).await;
             finish_update_check(&c, check, done.is_ok()).await;
             done
+        }
+        Some(Cmd::Pipe) => {
+            let c = match open().await {
+                Ok(c) => c,
+                Err(Fail(code, msg)) => {
+                    // A program reading stdout learns why there is no `ready`.
+                    pipe::report_open_failure(&msg);
+                    return Err(Fail(code, msg));
+                }
+            };
+            pipe::run(c).await
         }
         // main runs it before anything else.
         Some(Cmd::Update) => Ok(()),
