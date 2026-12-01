@@ -2,7 +2,9 @@
 #![allow(dead_code)]
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
 
 /// The main-thread stack Windows gives a program, in KiB. macOS and Linux
 /// give 8 MiB, so a command that needs more than this would pass there and
@@ -24,4 +26,121 @@ pub fn windows_stack(program: impl AsRef<OsStr>) -> Command {
     }
     #[cfg(not(unix))]
     Command::new(program)
+}
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_socketchat");
+
+/// The program, with the 1 MiB main-thread stack Windows gives it, so a
+/// command that needs more fails here on every system.
+pub fn bin() -> Command {
+    windows_stack(BIN)
+}
+
+/// The passphrase for every temporary profile in these tests: 16 random bytes
+/// in hex, made once per run so every command opens the same profiles.
+pub fn pass() -> &'static str {
+    static PASS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PASS.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+pub fn run(home: &Path, args: &[&str]) -> Output {
+    bin()
+        .args(args)
+        .env("SOCKETCHAT_HOME", home)
+        .env("SOCKETCHAT_PASSPHRASE", pass())
+        .env("SOCKETCHAT_NAME", home.file_name().unwrap())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+pub fn out(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+pub struct Server {
+    pub child: Child,
+    pub dir: tempfile::TempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn server() -> Server {
+    server_with_config(|c| c)
+}
+
+/// A server whose config file `edit` rewrites between init and run.
+pub fn server_with_config(edit: impl FnOnce(String) -> String) -> Server {
+    let listen = format!("127.0.0.1:{}", free_port());
+    server_at(&listen, edit).expect("server did not start")
+}
+
+/// A server set up fresh, with a new certificate, listening on `listen`.
+/// None when it could not start there.
+pub fn server_at(listen: &str, edit: impl FnOnce(String) -> String) -> Option<Server> {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let o = bin()
+        .args([
+            "server",
+            "init",
+            "--data-dir",
+            d,
+            "--host",
+            "127.0.0.1",
+            "--listen",
+            listen,
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", out(&o));
+    let cfg = dir.path().join("socketchat-server.toml");
+    std::fs::write(&cfg, edit(std::fs::read_to_string(&cfg).unwrap())).unwrap();
+    let mut child = bin()
+        .args(["server", "run", "--data-dir", d])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let s = Server { child, dir };
+    first.contains("listening").then_some(s)
+}
+
+pub fn server_invite(s: &Server) -> String {
+    let o = bin()
+        .args([
+            "server",
+            "invite",
+            "--data-dir",
+            s.dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", out(&o));
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
