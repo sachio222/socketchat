@@ -47,14 +47,15 @@ The command and event tables are the plan's **Protocol** section, which is autho
 | `at` | when a message was sent, Unix seconds | integer | sender's app |
 | `file` | file id, lowercase hex | string | server file store |
 | `link` | invite link; **holds a secret**: whoever has it can join | string | inviter's app |
-| `verified` | whether this profile verified that member (invite or safety number) | bool | profile store |
+| `verified` | whether this profile verified that member (invite or safety number), read from the store when the event is made. A member who joined through this profile's own link is verified once both their profile and their invite proof have arrived (core `take_expected_joiner`, `trust`); a member whose profile has not arrived is never verified | bool | profile store |
+| `name` in `joined`, `left`, `status` | the name the member chose, from their profile. `status` lists a member whose profile has not arrived as "someone (…)"; `joined` waits for the profile | string | the member's app, kept in the profile store |
 
 ### Event (stdout)
 
 | Event | Producer | Delivery | Ordering |
 |---|---|---|---|
-| `message`, `file` | server log, read by `sync` | at-most-once per process run; the profile marks what it printed as seen (Task 3), so a restart shows only unseen ones again | by `seq` within a room |
-| `joined`, `left` | roster diff after each sync and command | at-most-once per change per run; none for the startup snapshot | after the event that caused it |
+| `message`, `file` | server log, read by `sync` | at-most-once: once a `message` line is written, the profile marks its room read up to its `seq` (`mark_seen_upto`), so a restart does not print it again; a line that could not be written stays unread | by `seq` within a room |
+| `joined`, `left` | roster diff after each sync and command, over members whose profile has arrived (`MemberView::introduced`) | at-most-once per change per run; none for the startup snapshot. `joined` prints when the member's profile arrives, which needs the joiner's app to sync once after it is let in; a member who leaves before then gets neither event | after the event that caused it |
 | `warning`, `disconnected`, `reconnected` | `Client` events | at-most-once per occurrence | as they happen |
 | answers (`sent`, `invite`, …) | the loop | exactly one answer per command | command order |
 
@@ -75,6 +76,14 @@ Source of truth: the server's room log for messages and membership; the profile 
 |---|---|---|---|
 | 1-2 | malformed or oversized line | discarded, error answered | `error` `bad-json` |
 | 3 | unknown room or member | error answered | `no-such-group` / `no-such-member` |
+| 3 | `remove` names more than one member | nothing sent; the sentence asks for the name with the start of the key, as `bo#1a2b` (the `invite --group <room> <name>` rule, `Client::members_named`) | `error` `failed` |
+| 3 | `remove` by a member who is not an admin of the room | refused before anything is sent; the server would refuse the commit too ("removing someone needs an admin") | `error` `not-allowed` |
+| 3 | `invite` in a room that lets only admins invite, by a member who is not one | core refuses before anything is sent, in its own words | `error` `not-allowed` |
+| 4 | the server refuses an `invite` or `remove` (`NetError::Refused`) | nothing changed | `error` `not-allowed` |
+| 4 | `invite` or `remove` finds the connection gone | `disconnected` prints once (`Roster::went_offline`, as for `send`), and the loop looks again every second | `disconnected`, then the command's `error` |
+| 4 | `invite` whose request went out and whose answer never came | the server may hold the invite, but no link came back, so nobody can use it; the pipe does not retry | `error` `outcome-unknown`: send `invite` again for a new link |
+| 4 | `remove` whose commit went out and whose answer never came | the commit stays staged and a later sync settles it; if it landed, `left` prints then | `error` `outcome-unknown`: check `status` before trying again |
+| 4 | someone joins through a link and their app ends before it syncs again (a CLI `join` that returns before the inviter lets them in) | they are in the room, but their name and identity have not arrived; `status` lists them as "someone (…)", unverified | `joined` once their app next syncs |
 | 3 | file over the server's limit | error answered, loop continues | `file-too-large` |
 | 4 | server unreachable | the loop keeps serving stdin and looks again every second; `disconnected` prints once per outage; a command that finds the connection gone prints it too, at once | `disconnected` once |
 | 4 | connection drops and returns | the first sync that finds no connection lost prints `reconnected`; each later outage is reported again | `disconnected`, `reconnected`, `disconnected` |
@@ -144,7 +153,18 @@ The pipe has no model in it. An AI agent that drives the pipe is one more person
 | With two servers, one stopped while a held text waits for the other, the text posts and the pipe answers `sent`; `socketchat send` exits 0 | `pipe_sends_a_held_text_while_another_server_is_down`, `send_waits_out_a_held_text_while_another_server_is_down` (both fail without the fix: "Not sent, because the connection to the server dropped ..."), commit 9c1c39a; Ada's log shows the text | two local servers + binary | PROVEN |
 | A text the server took is reported posted with the server's seq when this app cannot save its own copy, held or not, and the write failure is a warning | `a_held_text_the_server_took_is_posted_though_its_copy_was_not_saved`, `a_text_the_server_took_is_sent_though_its_copy_was_not_saved` (before the fix: `Refused("local storage: ...")` and `Err(Storage(...))`), commit fdfba42; a store test hook makes the next message write a real SQLite error | local server, core client | PROVEN |
 | The pipe's unheld `sent` carries the seq the server gave, also when the local write failed | code reads `SendOutcome::Sent { seq }`; no binary test injects a store failure (the built program has no test hooks) | code | UNKNOWN |
-| Invites, joins verified, status and remove | Task 3 tests | — | UNKNOWN |
+| `invite` answers a `socketchat://` link; the person who joins with it is announced by push as `joined` with their name and `verified:true`, with no command to the pipe | `pipe_invite_lets_a_new_member_in_verified`, commit ecb6282: `joined` printed 141 to 294 ms after Bo's `join` returned over four runs, with Bo's `sync` in between (the sync that sends his profile); Bo's own app says "You joined Demo" | local server + binary | PROVEN |
+| `joined` waits for the member's profile; before it arrives core reports the member unintroduced, unnamed and unverified | `a_member_is_introduced_once_their_profile_arrives` (socketchat-testkit), commit ecb6282; `pipe_invite_lets_a_new_member_in_verified` fails without the roster change: `{"name":"someone (fc713b)","verified":false}` | local server, core client and binary | PROVEN |
+| A joiner whose app ends before it syncs again is announced by `joined` within 5 s of their `join` returning | not shown: the `joined` needs the joiner's profile, which a CLI `join` that returns before the inviter lets them in sends only on its next sync | none | UNKNOWN (core design; see open items) |
+| `status` names the post-quantum suite as `status --group` does, and lists members with `you` and `admin` | `pipe_status_names_the_post_quantum_suite`, commit ecb6282; the suite string comes from core `suite_text` | local server + binary | PROVEN |
+| `remove` answers `removed`, the pipe prints `left`, and the removed member's own app says they are out | `pipe_remove_takes_a_member_out`, commit ecb6282; checked from Bo's `sync`: "You are no longer in Demo." | local server + binary, removed member's app | PROVEN |
+| An unknown member is `no-such-member`; a member who is not an admin gets `not-allowed` and the room keeps the admin | `pipe_remove_unknown_member_is_an_error`, `pipe_remove_by_a_member_who_is_not_an_admin_is_not_allowed` (Ada posts afterwards and Bo reads it), commit ecb6282 | local server + binary | PROVEN |
+| An unknown room is `no-such-group` for `status`, `invite` and `remove`, echoing `id` and `op` | `pipe_status_of_an_unknown_room_is_no_such_group`, commit ecb6282 | local server + binary | PROVEN |
+| `invite` and `remove` sent after the server dies are each answered, in order, and `disconnected` prints once | `pipe_invite_and_remove_report_a_lost_server_once`, commit ecb6282; the test accepts `failed` or `outcome-unknown`, since it cannot fix whether the request had gone out | local server stopped + binary | PROVEN |
+| `invite` and `remove` answer `outcome-unknown` when the request went out and the answer was lost | code maps `post_outcome_unknown`; no binary test cuts a reply in the middle of these requests | code | UNKNOWN |
+| `invite` in a room that lets only admins invite answers `not-allowed` | code only; the CLI cannot set that room setting, and no test drives it | code | UNKNOWN |
+| `remove` with a name two members share answers `failed` with the `name#1a2b` hint | code only; no test has two members with one name | code | UNKNOWN |
+| Messages the pipe prints are marked read in the profile, and a restart does not print them again | `pipe_marks_what_it_printed_as_read`, commit ecb6282: after the pipe printed "first" and "second", `log --limit 1` shows "bo: second" (it shows "bo: first" without the change); a restarted pipe prints no `message` in 2 s | local server + binary, profile store through `log` | PROVEN |
 | Files round-trip; oversized files refused; messages during an upload not held | Task 4 tests | — | UNKNOWN |
 | Each Linux release binary has a published SHA-256 | Task 5 script check on v0.6.2; first real release | — | UNKNOWN until v0.7.0 is tagged |
 | The released 0.7.0 aarch64 binary runs `pipe` inside unkernel in a browser | plan 3, live page | — | UNKNOWN |
@@ -153,4 +173,7 @@ The pipe has no model in it. An AI agent that drives the pipe is one more person
 
 - **Duplicate sends on retry:** no idempotency key. Settle by having programs not resend after a `failed` send without first checking the room (`log`), or by adding a client-chosen key to `send` later. Owner: plan 3 (the page must not auto-retry sends).
 - **Connect-time `Net(Disconnected)` is classed as `outcome-unknown`:** a post that never went out can be answered "may or may not have been sent". Settle by telling connect errors from request errors in `post_outcome_unknown`; ledgered for later.
+- **`joined` depends on the joiner's app:** the name and the verified mark come from the joiner's profile, which their app sends on its first sync after being let in. A joiner whose app stays open (chat screen, pipe) sends it at once; one who ran `socketchat join` and closed it sends it on their next `sync`. Settle, if it matters, by having `join` wait for the add; core's call, not the pipe's.
+- **Marking read passes over lines the pipe never printed:** `mark_seen_upto(seq)` marks every line up to the printed one, including older lines another command fetched (such as `socketchat sync`, which prints but does not mark read). Settle by printing unread stored lines when the pipe starts, or by marking only a run of printed lines; ledgered for a later task.
+- **Unproven error paths:** `invite` and `remove` `outcome-unknown`, `invite` `not-allowed` in an admins-only room, and `remove` with a shared name have code but no test. Settle with a core test hook or a `CutProxy` binary test.
 - The rows marked UNKNOWN or FAILED above, each settled by the task named.
