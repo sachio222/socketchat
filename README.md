@@ -160,7 +160,7 @@ The server stores and forwards encrypted data. It never sees message text, file 
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Contributor Covenant 2.1.
 - [docs/architecture.md](docs/architecture.md) and [docs/protocol.md](docs/protocol.md): how the code fits together, for contributors.
 - [docs/design.md](docs/design.md): the design Socketchat v4.0 was built from.
-- [site/](site/): the pages served at socketchat.org.
+- [site/](site/): an early version of the socketchat.org pages. The live site is kept outside this repository.
 
 ## License
 
