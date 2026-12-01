@@ -55,8 +55,6 @@ const OPS: [&str; 7] = [
 ];
 
 /// Why a command failed.
-// The file and room commands that use the rest of these arrive in a later change.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorCode {
@@ -93,8 +91,6 @@ pub struct MemberStatus {
 }
 
 /// An event written to stdout. Events that answer a command echo its `id`.
-// The file and room commands that use the rest of these arrive in a later change.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Out {

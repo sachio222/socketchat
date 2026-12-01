@@ -125,9 +125,15 @@ fn ada_on_server() -> (Server, tempfile::TempDir, PathBuf) {
 }
 
 fn ada_on(s: Server) -> (Server, tempfile::TempDir, PathBuf) {
+    let link = server_invite(&s);
+    ada_through(s, &link)
+}
+
+/// Ada on a server, joined through `link`.
+fn ada_through(s: Server, link: &str) -> (Server, tempfile::TempDir, PathBuf) {
     let home = tempfile::tempdir().unwrap();
     let ada = home.path().join("ada");
-    let o = run(&ada, &["join", &server_invite(&s)]);
+    let o = run(&ada, &["join", link]);
     assert!(o.status.success(), "{}", out(&o));
     (s, home, ada)
 }
@@ -138,7 +144,13 @@ fn demo_room() -> (Server, tempfile::TempDir, PathBuf, PathBuf) {
 }
 
 fn demo_room_on(s: Server) -> (Server, tempfile::TempDir, PathBuf, PathBuf) {
-    let (s, home, ada) = ada_on(s);
+    let link = server_invite(&s);
+    demo_room_through(s, &link)
+}
+
+/// Ada and Bo in a room called Demo, with Ada joined through `link`.
+fn demo_room_through(s: Server, link: &str) -> (Server, tempfile::TempDir, PathBuf, PathBuf) {
+    let (s, home, ada) = ada_through(s, link);
     let bo = home.path().join("bo");
     let o = run(&ada, &["new", "Demo"]);
     assert!(o.status.success(), "{}", out(&o));
@@ -738,4 +750,343 @@ fn pipe_marks_what_it_printed_as_read() {
     let log = out(&o);
     assert!(log.contains("bo: second"), "{log}");
     assert!(!log.contains("first"), "{log}");
+}
+
+/// `len` random bytes in a file called `name` in `dir`.
+fn random_file(dir: &Path, name: &str, len: usize) -> (PathBuf, Vec<u8>) {
+    let mut bytes = vec![0u8; len];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+    let path = dir.join(name);
+    std::fs::write(&path, &bytes).unwrap();
+    (path, bytes)
+}
+
+/// A command line with `path` as a JSON string, whatever it holds.
+fn send_file_line(id: &str, path: &Path) -> String {
+    serde_json::json!({"op":"send_file","id":id,"group":"demo","path":path}).to_string()
+}
+
+fn save_line(id: &str, file: &str, dir: &Path) -> String {
+    serde_json::json!({"op":"save","id":id,"group":"demo","file":file,"dir":dir}).to_string()
+}
+
+#[test]
+fn pipe_file_round_trip() {
+    let (_s, home, ada, bo) = demo_room();
+    let mut pa = PipeProc::start(&ada);
+    pa.wait_for("ready", SECS);
+    let mut pb = PipeProc::start(&bo);
+    pb.wait_for("ready", SECS);
+    let files = tempfile::tempdir().unwrap();
+    let (path, bytes) = random_file(files.path(), "random.bin", 200 * 1024);
+    pa.send(&send_file_line("f", &path));
+    let sent = pa.wait_for("sent_file", SECS);
+    assert_eq!(sent["id"], "f", "{sent}");
+    assert_eq!(sent["group"], "Demo", "{sent}");
+    assert_eq!(sent["name"], "random.bin", "{sent}");
+    assert_eq!(sent["size"], 204800, "{sent}");
+    let id = sent["file"].as_str().unwrap().to_string();
+    assert_eq!(id.len(), 32, "{sent}");
+    assert!(
+        id.chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "{sent}"
+    );
+    let offered = pb.wait_for("file", SECS);
+    assert_eq!(
+        offered,
+        serde_json::json!({"ev":"file","group":"Demo","from":"ada","file":id,"name":"random.bin","size":204800,"mime":"application/octet-stream"})
+    );
+    let into = home.path().join("saved");
+    std::fs::create_dir(&into).unwrap();
+    pb.send(&save_line("s", &id, &into));
+    let saved = pb.wait_for("saved", SECS);
+    assert_eq!(saved["id"], "s", "{saved}");
+    assert_eq!(saved["group"], "Demo", "{saved}");
+    assert_eq!(saved["file"], id.as_str(), "{saved}");
+    let at = PathBuf::from(saved["path"].as_str().unwrap());
+    assert_eq!(at.parent(), Some(into.as_path()), "{saved}");
+    assert_eq!(std::fs::read(&at).unwrap(), bytes);
+}
+
+#[test]
+fn pipe_marks_printed_files_as_read() {
+    let (_s, _home, ada, bo) = demo_room();
+    let mut pa = PipeProc::start(&ada);
+    pa.wait_for("ready", SECS);
+    let mut pb = PipeProc::start(&bo);
+    pb.wait_for("ready", SECS);
+    let files = tempfile::tempdir().unwrap();
+    for name in ["first.bin", "second.bin"] {
+        let (path, _) = random_file(files.path(), name, 1000);
+        pa.send(&send_file_line(name, &path));
+        pa.wait_for("sent_file", SECS);
+        let f = pb.wait_for("file", SECS);
+        assert_eq!(f["name"], name, "{f}");
+    }
+    pb.send(r#"{"op":"quit"}"#);
+    assert_eq!(pb.exit(Duration::from_secs(5)).code(), Some(0));
+    // `log` shows the oldest unread line when any is unread, and the newest
+    // when none is: with both read, the second file's line.
+    let o = run(&bo, &["log", "--group", "Demo", "--limit", "1"]);
+    let log = out(&o);
+    assert!(log.contains("second.bin"), "{log}");
+    assert!(!log.contains("first.bin"), "{log}");
+}
+
+#[test]
+fn pipe_file_over_the_server_limit_is_refused() {
+    let s = common::server_with_config(|c| {
+        c.lines()
+            .map(|l| match l.split('=').next().map(str::trim) {
+                Some("max_file_mb") => "max_file_mb = 1".to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let (_s, home, ada, _bo) = demo_room_on(s);
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    let (path, _) = random_file(home.path(), "big.bin", 2 * 1024 * 1024);
+    p.send(&send_file_line("big", &path));
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["code"], "file-too-large", "{e}");
+    assert_eq!(e["id"], "big", "{e}");
+    assert_eq!(e["op"], "send_file", "{e}");
+    assert_eq!(
+        e["text"], "this file is larger than this server's limit of 1 MB",
+        "{e}"
+    );
+    // The pipe keeps going.
+    p.send(r#"{"op":"send","id":"after","group":"demo","text":"still here"}"#);
+    let sent = p.wait_for("sent", SECS);
+    assert_eq!(sent["id"], "after", "{sent}");
+}
+
+#[test]
+fn pipe_save_unknown_file_is_an_error() {
+    let (_s, home, ada, _bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(&save_line("u", "00", home.path()));
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["code"], "no-such-file", "{e}");
+    assert_eq!(e["id"], "u", "{e}");
+    assert_eq!(e["op"], "save", "{e}");
+}
+
+#[test]
+fn pipe_save_checks_the_file_id_and_the_folder() {
+    let (_s, home, ada, bo) = demo_room();
+    let mut pa = PipeProc::start(&ada);
+    pa.wait_for("ready", SECS);
+    let mut pb = PipeProc::start(&bo);
+    pb.wait_for("ready", SECS);
+    let (path, _) = random_file(home.path(), "notes.bin", 1000);
+    pa.send(&send_file_line("f", &path));
+    let id = pa.wait_for("sent_file", SECS)["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    pb.wait_for("file", SECS);
+    // Not hex, hex of the wrong length, and an id no file in the room has.
+    for (n, bad) in ["zz", "abc", &"0".repeat(32)].into_iter().enumerate() {
+        let tag = format!("bad{n}");
+        pb.send(&save_line(&tag, bad, home.path()));
+        let e = pb.wait_for("error", SECS);
+        assert_eq!(e["code"], "no-such-file", "{bad}: {e}");
+        assert_eq!(e["id"], tag.as_str(), "{e}");
+        assert_eq!(e["op"], "save", "{e}");
+    }
+    // A folder that is not there is not made.
+    let missing = home.path().join("not-here");
+    pb.send(&save_line("d", &id, &missing));
+    let e = pb.wait_for("error", SECS);
+    assert_eq!(e["code"], "failed", "{e}");
+    assert_eq!(e["id"], "d", "{e}");
+    assert_eq!(e["op"], "save", "{e}");
+    assert!(!missing.exists(), "the pipe made {missing:?}");
+    // A path with no file behind it is not sent.
+    pa.send(&send_file_line("g", &home.path().join("nothing.bin")));
+    let e = pa.wait_for("error", SECS);
+    assert_eq!(e["code"], "failed", "{e}");
+    assert_eq!(e["id"], "g", "{e}");
+    assert_eq!(e["op"], "send_file", "{e}");
+    // An unknown room, for both.
+    pa.send(
+        &serde_json::json!({"op":"send_file","id":"r1","group":"nope","path":path}).to_string(),
+    );
+    let e = pa.wait_for("error", SECS);
+    assert_eq!(e["code"], "no-such-group", "{e}");
+    assert_eq!(e["op"], "send_file", "{e}");
+    pb.send(
+        &serde_json::json!({"op":"save","id":"r2","group":"nope","file":id,"dir":home.path()})
+            .to_string(),
+    );
+    let e = pb.wait_for("error", SECS);
+    assert_eq!(e["code"], "no-such-group", "{e}");
+    assert_eq!(e["op"], "save", "{e}");
+}
+
+#[test]
+fn pipe_message_during_a_command_is_not_held() {
+    let (_s, home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    // Let the pipe finish its first sync and settle into its long wait.
+    std::thread::sleep(Duration::from_secs(2));
+    let (path, _) = random_file(home.path(), "big.bin", 2 * 1024 * 1024);
+    p.send(&send_file_line("up", &path));
+    let asked = Instant::now();
+    // Bo's send starts as the upload does, on a thread of its own.
+    let bo_send = std::thread::spawn(move || {
+        let o = run(&bo, &["send", "--group", "Demo", "during"]);
+        assert!(o.status.success(), "{}", out(&o));
+        Instant::now()
+    });
+    let sent = p.next_event(Duration::from_secs(30));
+    let uploaded = Instant::now();
+    assert_eq!(sent["ev"], "sent_file", "{sent}");
+    assert_eq!(sent["id"], "up", "{sent}");
+    let bo_done = bo_send.join().unwrap();
+    println!(
+        "upload took {:?}; Bo's send returned {}",
+        uploaded - asked,
+        if bo_done <= uploaded {
+            format!("{:?} before the upload finished", uploaded - bo_done)
+        } else {
+            format!("{:?} after the upload finished", bo_done - uploaded)
+        }
+    );
+    // Bo's text was in the room before the upload ended, or arrives after
+    // it: either way it prints within 3 s of the later of the two.
+    let from = uploaded.max(bo_done);
+    let m = p.wait_for(
+        "message",
+        Duration::from_secs(3).saturating_sub(from.elapsed()),
+    );
+    println!(
+        "message printed {:?} after the upload finished, {:?} after the later of the upload and Bo's send",
+        uploaded.elapsed(),
+        from.elapsed()
+    );
+    assert_eq!(m["from"], "bo", "{m}");
+    assert_eq!(m["text"], "during", "{m}");
+}
+
+/// A relay in front of a server. Once armed, it lets `after` bytes of the
+/// client's requests through, then passes the request that crosses that
+/// mark to the server, drops every answer and closes both sides: a request
+/// that went out and whose answer never came. It disarms itself, so the
+/// next connection goes through whole.
+struct CutRelay {
+    port: u16,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CutRelay {
+    fn start(target: u16, after: usize) -> CutRelay {
+        use std::io::Read;
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_here = armed.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else {
+                    continue;
+                };
+                let cut = Arc::new(AtomicBool::new(false));
+                let (mut from_server, mut to_client) =
+                    (server.try_clone().unwrap(), client.try_clone().unwrap());
+                let cut_answers = cut.clone();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n @ 1..) = from_server.read(&mut buf) {
+                        if cut_answers.load(SeqCst) || to_client.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let (mut from_client, mut to_server) = (client, server);
+                let armed = armed_here.clone();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut since_armed = 0;
+                    while let Ok(n @ 1..) = from_client.read(&mut buf) {
+                        let last = armed.load(SeqCst) && {
+                            since_armed += n;
+                            since_armed > after
+                        };
+                        if last {
+                            armed.store(false, SeqCst);
+                            cut.store(true, SeqCst);
+                        }
+                        if to_server.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        if last {
+                            std::thread::sleep(Duration::from_millis(200));
+                            let _ = to_server.shutdown(Shutdown::Both);
+                            let _ = from_client.shutdown(Shutdown::Both);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        CutRelay { port, armed }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn pipe_upload_whose_answer_is_lost_is_outcome_unknown() {
+    let s = server();
+    let link = server_invite(&s);
+    let target: u16 = link
+        .trim_start_matches("socketchat://127.0.0.1:")
+        .split('/')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no port in {link}"));
+    let relay = CutRelay::start(target, 300 * 1024);
+    let through = link.replace(&format!(":{target}/"), &format!(":{}/", relay.port));
+    let (_s, home, ada, bo) = demo_room_through(s, &through);
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    let (path, _) = random_file(home.path(), "cut.bin", 2 * 1024 * 1024);
+    relay.arm();
+    p.send(&send_file_line("up", &path));
+    let end = Instant::now() + SECS;
+    let (mut disconnects, mut answer) = (0, None);
+    while answer.is_none() || disconnects == 0 {
+        let e = p.next_event(end.saturating_duration_since(Instant::now()));
+        match e["ev"].as_str().unwrap() {
+            "disconnected" => disconnects += 1,
+            "error" if e["id"] == "up" => answer = Some(e),
+            "sent_file" => panic!("the upload was answered sent: {e}"),
+            _ => {}
+        }
+    }
+    let e = answer.unwrap();
+    assert_eq!(e["code"], "outcome-unknown", "{e}");
+    assert_eq!(e["op"], "send_file", "{e}");
+    assert_eq!(disconnects, 1);
+    // The cut came before the offer, so the room has no file, and the pipe
+    // does not try again once the connection is back.
+    p.wait_for("reconnected", SECS);
+    p.send(r#"{"op":"quit"}"#);
+    p.exit(Duration::from_secs(5));
+    let o = run(&bo, &["log", "--group", "Demo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(!out(&o).contains("cut.bin"), "{}", out(&o));
 }

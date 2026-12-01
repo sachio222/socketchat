@@ -10,16 +10,18 @@ pub mod protocol;
 mod roster;
 
 use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 use socketchat_core::client::{
     connection_lost, post_outcome_unknown, suite_text, Client, Event, HeldEnd, SendOutcome,
 };
+use socketchat_core::files::FileOffer;
 use socketchat_core::net::NetError;
 use socketchat_core::sanitize::{clean_name, clean_text};
 use socketchat_core::settings::WhoCanInvite;
 use socketchat_core::CoreError;
-use socketchat_proto::msg::GroupId;
+use socketchat_proto::msg::{FileId, GroupId};
 
 use crate::{group_by_name, group_name, Fail};
 use input::{split_lines, Input, MAX_LINE};
@@ -70,6 +72,17 @@ fn outs(c: &Client, events: Vec<Event>) -> (Vec<Out>, Vec<(GroupId, u64)>) {
                     notice: line.notice,
                 });
             }
+            Event::FileOffered { group, file, seq } => {
+                read.push((group, seq));
+                outs.push(Out::File {
+                    group: group_name(c, group),
+                    from: clean_name(&sender_of(c, group, &file)),
+                    file: hex(&file.id.0),
+                    name: clean_text(&file.name),
+                    size: file.size,
+                    mime: clean_text(&file.mime),
+                });
+            }
             Event::Warning(w) => outs.push(Out::Warning {
                 text: clean_text(&w),
             }),
@@ -89,6 +102,34 @@ fn outs(c: &Client, events: Vec<Event>) -> (Vec<Out>, Vec<(GroupId, u64)>) {
         }
     }
     (outs, read)
+}
+
+/// Who offered `file` in room `gid`, as the profile names them.
+fn sender_of(c: &Client, gid: GroupId, file: &FileOffer) -> String {
+    c.shared_files(gid)
+        .into_iter()
+        .find(|f| f.offer.id == file.id)
+        .map(|f| f.from)
+        .unwrap_or_else(|| "someone".into())
+}
+
+/// A file id as the events write it: lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The file id a command names, or None when `text` is not 32 lowercase
+/// hex digits.
+fn file_id(text: &str) -> Option<FileId> {
+    let digit = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if text.len() != 32 || !text.bytes().all(digit) {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(FileId(id))
 }
 
 /// A room's name for an event after the room is gone.
@@ -449,6 +490,98 @@ async fn remove(
     }
 }
 
+/// The answer for a file whose upload or offer went out and whose answer
+/// never came.
+const SEND_FILE_UNKNOWN: &str = "The connection dropped while the file was going, so the room may or may not have it. It will not be tried again, and sending it again may give the room two copies.";
+
+/// Sends a file to a room as it is: a program sends what it was given, so
+/// photos and videos keep their location and device data.
+async fn send_file(
+    c: &mut Client,
+    roster: &mut Roster,
+    id: Option<String>,
+    group: &str,
+    path: &Path,
+) -> Result<Out, Fail> {
+    let gid = match room(c, &id, "send_file", group) {
+        Ok(g) => g,
+        Err(out) => return Ok(out),
+    };
+    if !path.is_file() {
+        return Ok(failed(
+            id,
+            "send_file",
+            ErrorCode::Failed,
+            &format!("There is no file at {}. Nothing was sent.", path.display()),
+        ));
+    }
+    match c.send_file(gid, path, true).await {
+        Ok(offer) => Ok(Out::SentFile {
+            id,
+            group: group_name(c, gid),
+            file: hex(&offer.id.0),
+            name: clean_text(&offer.name),
+            size: offer.size,
+        }),
+        Err(e @ CoreError::FileTooLarge { .. }) => Ok(failed(
+            id,
+            "send_file",
+            ErrorCode::FileTooLarge,
+            &Fail::from(e).1,
+        )),
+        Err(e) => command_failed(roster, id, "send_file", e, SEND_FILE_UNKNOWN),
+    }
+}
+
+/// Saves a file someone offered in a room as a new file in `dir`, which
+/// must already exist. Saving only reads from the server, so a failure
+/// leaves nothing behind and can be tried again.
+async fn save(
+    c: &mut Client,
+    roster: &mut Roster,
+    id: Option<String>,
+    group: &str,
+    file: &str,
+    dir: &Path,
+) -> Result<Out, Fail> {
+    let gid = match room(c, &id, "save", group) {
+        Ok(g) => g,
+        Err(out) => return Ok(out),
+    };
+    let room = group_name(c, gid);
+    let Some(fid) = file_id(file).filter(|f| c.files(gid).iter().any(|o| o.id == *f)) else {
+        return Ok(failed(
+            id,
+            "save",
+            ErrorCode::NoSuchFile,
+            &format!("No file in {room} has the id {file}."),
+        ));
+    };
+    if !dir.is_dir() {
+        return Ok(failed(
+            id,
+            "save",
+            ErrorCode::Failed,
+            &format!(
+                "There is no folder at {}. Nothing was saved.",
+                dir.display()
+            ),
+        ));
+    }
+    match c.save_file(gid, fid, dir).await {
+        Ok(path) => Ok(Out::Saved {
+            id,
+            group: room,
+            file: hex(&fid.0),
+            path,
+        }),
+        Err(e) => {
+            note_lost(roster, &e)?;
+            Ok(failed(id, "save", ErrorCode::Failed, &Fail::from(e).1))
+        }
+    }
+}
+
 /// What a line on stdin asks the loop to do next.
 enum Flow {
     Go,
@@ -490,19 +623,15 @@ async fn answer(c: &mut Client, roster: &mut Roster, input: Input) -> Result<Flo
         Ok(Command::Invite { id, group }) => invite(c, roster, id, &group).await?,
         Ok(Command::Status { id, group }) => status(c, id, &group),
         Ok(Command::Remove { id, group, member }) => remove(c, roster, id, &group, &member).await?,
-        // The file commands arrive with the file change.
-        Ok(Command::SendFile { id, .. }) => failed(
+        Ok(Command::SendFile { id, group, path }) => {
+            send_file(c, roster, id, &group, &path).await?
+        }
+        Ok(Command::Save {
             id,
-            "send_file",
-            ErrorCode::Failed,
-            "That command is not available yet.",
-        ),
-        Ok(Command::Save { id, .. }) => failed(
-            id,
-            "save",
-            ErrorCode::Failed,
-            "That command is not available yet.",
-        ),
+            group,
+            file,
+            dir,
+        }) => save(c, roster, id, &group, &file, &dir).await?,
     };
     emit(&out)?;
     // Whatever the command left behind, and anything that came in meanwhile,
@@ -571,5 +700,22 @@ mod tests {
     #[test]
     fn idle_wait_lets_a_quiet_room_rest() {
         assert!(IDLE_PIPE >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn file_ids_are_32_lowercase_hex_digits_both_ways() {
+        let id = FileId([0xab; 16]);
+        assert_eq!(hex(&id.0), "ab".repeat(16));
+        assert_eq!(file_id(&"ab".repeat(16)), Some(id));
+        for bad in [
+            "00".to_string(),
+            "AB".repeat(16),
+            format!("+f{}", "0".repeat(30)),
+            format!("{}g", "0".repeat(31)),
+            format!("é{}", "0".repeat(30)),
+            "0".repeat(33),
+        ] {
+            assert_eq!(file_id(&bad), None, "{bad}");
+        }
     }
 }
