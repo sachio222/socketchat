@@ -76,6 +76,27 @@ async fn group_of_three() {
     }
 }
 
+/// A removal the server took is done, even when this app cannot update
+/// its own list of members: that failure is a warning, never an error that
+/// would say the member is still in.
+#[tokio::test]
+async fn a_removal_the_server_took_is_done_though_the_local_write_failed() {
+    let s = TestServer::start().await;
+    let (g, mut all) = group(&s, &["Ada", "Bo", "Cy"]).await;
+    let ck = key_of(&all[2], g);
+    all[0].test_fail_next_member_removal();
+    all[0].remove_member(g, &ck).await.unwrap();
+    let warned = drain(&mut all[0]).await.into_iter().any(|e| {
+        matches!(&e, Event::Warning(w) if w.starts_with("Cy is out of Crew, but this app could not update its list of members:"))
+    });
+    assert!(warned, "no warning about the failed write");
+    settle_all(&mut all).await;
+    assert!(drain(&mut all[2])
+        .await
+        .iter()
+        .any(|e| matches!(e, Event::Left { .. })));
+}
+
 #[tokio::test]
 async fn remove_member_cannot_read_later() {
     let s = TestServer::start().await;

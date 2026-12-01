@@ -22,10 +22,15 @@ struct PipeProc {
 
 impl PipeProc {
     fn start(home: &Path) -> PipeProc {
+        PipeProc::start_with(home, pass())
+    }
+
+    /// Starts the pipe on `home` with `passphrase`.
+    fn start_with(home: &Path, passphrase: &str) -> PipeProc {
         let mut child = bin()
             .arg("pipe")
             .env("SOCKETCHAT_HOME", home)
-            .env("SOCKETCHAT_PASSPHRASE", pass())
+            .env("SOCKETCHAT_PASSPHRASE", passphrase)
             .env("SOCKETCHAT_NAME", home.file_name().unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -318,6 +323,24 @@ fn pipe_exits_one_when_the_profile_is_open_elsewhere() {
     );
     assert_eq!(second.exit(Duration::from_secs(5)).code(), Some(1));
     assert!(!second.has_output(), "more output after the error");
+}
+
+#[test]
+fn pipe_exits_two_on_a_wrong_passphrase() {
+    let (_s, _home, ada) = ada_on_server();
+    let mut p = PipeProc::start_with(&ada, "not the passphrase");
+    let e = p.next_event(SECS);
+    assert_eq!(e["ev"], "error", "{e}");
+    assert_eq!(e["code"], "failed", "{e}");
+    assert!(
+        e["text"]
+            .as_str()
+            .unwrap()
+            .contains("That passphrase does not open this profile."),
+        "{e}"
+    );
+    assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(2));
+    assert!(!p.has_output(), "more output after the error");
 }
 
 #[test]
@@ -1024,15 +1047,24 @@ fn pipe_save_checks_the_file_id_and_the_folder() {
 
 #[test]
 fn pipe_message_during_a_command_is_not_held() {
-    let (_s, home, ada, bo) = demo_room();
+    // Ada's requests pass through a relay that, once armed, lets 512 KiB a
+    // second through: her 2 MiB upload takes about four seconds, and Bo's
+    // text lands in the room while it runs.
+    let s = server();
+    let link = server_invite(&s);
+    let target = port_of(&link);
+    let relay = SlowRelay::start(target, 512 * 1024);
+    let through = link.replace(&format!(":{target}/"), &format!(":{}/", relay.port));
+    let (_s, home, ada, bo) = demo_room_through(s, &through);
     let mut p = PipeProc::start(&ada);
     p.wait_for("ready", SECS);
-    // Let the pipe finish its first sync and settle into its long wait.
-    std::thread::sleep(Duration::from_secs(2));
+    // Commands are read after the first sync; then the pipe waits.
+    p.send(r#"{"op":"status","group":"Demo"}"#);
+    p.wait_for("status", SECS);
     let (path, _) = random_file(home.path(), "big.bin", 2 * 1024 * 1024);
+    relay.arm();
     p.send(&send_file_line("up", &path));
     let asked = Instant::now();
-    // Bo's send starts as the upload does, on a thread of its own.
     let bo_send = std::thread::spawn(move || {
         let o = run(&bo, &["send", "--group", "Demo", "during"]);
         assert!(o.status.success(), "{}", out(&o));
@@ -1043,29 +1075,78 @@ fn pipe_message_during_a_command_is_not_held() {
     assert_eq!(sent["ev"], "sent_file", "{sent}");
     assert_eq!(sent["id"], "up", "{sent}");
     let bo_done = bo_send.join().unwrap();
-    println!(
-        "upload took {:?}; Bo's send returned {}",
-        uploaded - asked,
-        if bo_done <= uploaded {
-            format!("{:?} before the upload finished", uploaded - bo_done)
-        } else {
-            format!("{:?} after the upload finished", bo_done - uploaded)
-        }
+    assert!(
+        bo_done < uploaded,
+        "Bo's send returned {:?} after the upload finished",
+        bo_done - uploaded
     );
-    // Bo's text was in the room before the upload ended, or arrives after
-    // it: either way it prints within 3 s of the later of the two.
-    let from = uploaded.max(bo_done);
+    println!(
+        "upload took {:?}; Bo's send returned {:?} before it finished",
+        uploaded - asked,
+        uploaded - bo_done
+    );
     let m = p.wait_for(
         "message",
-        Duration::from_secs(3).saturating_sub(from.elapsed()),
+        Duration::from_secs(3).saturating_sub(uploaded.elapsed()),
     );
     println!(
-        "message printed {:?} after the upload finished, {:?} after the later of the upload and Bo's send",
-        uploaded.elapsed(),
-        from.elapsed()
+        "message printed {:?} after the upload finished",
+        uploaded.elapsed()
     );
     assert_eq!(m["from"], "bo", "{m}");
     assert_eq!(m["text"], "during", "{m}");
+}
+
+/// A relay in front of a server that, once armed, passes what clients send
+/// at `rate` bytes a second, and answers at full speed.
+struct SlowRelay {
+    port: u16,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SlowRelay {
+    fn start(target: u16, rate: usize) -> SlowRelay {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_here = armed.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else {
+                    continue;
+                };
+                let (mut from_server, mut to_client) =
+                    (server.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from_server, &mut to_client);
+                });
+                let (mut from_client, mut to_server) = (client, server);
+                let armed = armed_here.clone();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    while let Ok(n @ 1..) = from_client.read(&mut buf) {
+                        if to_server.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        if armed.load(SeqCst) {
+                            std::thread::sleep(Duration::from_secs_f64(n as f64 / rate as f64));
+                        }
+                    }
+                    let _ = to_server.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+        SlowRelay { port, armed }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A relay in front of a server. Once armed, it lets `after` bytes of the
@@ -1219,4 +1300,47 @@ fn pipe_deletes_a_room_that_ends_while_it_runs() {
     assert_eq!(pb.exit(Duration::from_secs(5)).code(), Some(0));
     let ended = ended_on_disk(&bo);
     assert!(ended.is_empty(), "Bo's profile still holds {ended:?}");
+}
+
+/// The answer with `id`, skipping other events, within `within`.
+fn answer_to(p: &mut PipeProc, id: &str, within: Duration) -> serde_json::Value {
+    let end = Instant::now() + within;
+    loop {
+        let e = p.next_event(end.saturating_duration_since(Instant::now()));
+        if e["id"] == id {
+            return e;
+        }
+    }
+}
+
+#[test]
+fn pipe_send_the_server_refuses_is_not_allowed() {
+    // A room may keep 1 MB of messages here; texts of 16 KiB fill it.
+    let s = common::server_with_config(|c| {
+        c.lines()
+            .map(|l| match l.split('=').next().map(str::trim) {
+                Some("max_room_messages_mb") => "max_room_messages_mb = 1".to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let (_s, _home, ada, _bo) = demo_room_on(s);
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    let text = "x".repeat(16 * 1024);
+    for n in 1..=200 {
+        let id = n.to_string();
+        p.send(&serde_json::json!({"op":"send","id":id,"group":"Demo","text":text}).to_string());
+        let e = answer_to(&mut p, &id, SECS);
+        if e["ev"] == "sent" {
+            continue;
+        }
+        assert_eq!(e["ev"], "error", "{e}");
+        assert_eq!(e["code"], "not-allowed", "{e}");
+        assert_eq!(e["op"], "send", "{e}");
+        println!("text {n} was refused: {}", e["text"]);
+        return;
+    }
+    panic!("the room never filled");
 }

@@ -29,7 +29,7 @@ A profile can be open in one place at a time. While the chat screen has it open,
 - Commands are answered one at a time, in the order they arrive.
 - A room is named by `group`, matched by name and ignoring case, as `socketchat send --group` does.
 - Standard input ending, or a `quit` command, ends the process with exit code 0 once the command in progress has been answered.
-- A profile that cannot be opened (wrong passphrase, or open elsewhere) prints one `error` event, code `failed`, and exits with code 1. No `ready` comes first.
+- A profile that cannot be opened prints one `error` event, code `failed`, and no `ready`. The exit code is 2 when the passphrase does not open the profile, and 1 for anything else, such as a profile open elsewhere.
 
 ## Commands
 
@@ -96,8 +96,8 @@ An `error` event has a `code` for the program and a `text` sentence for a person
 | `no-such-member` | No member of the room has that name. |
 | `no-such-file` | No file in the room has that id. |
 | `file-too-large` | The file is over the server's size limit. The `text` gives the limit. |
-| `not-allowed` | The room, or the server, does not let you do that. Also a held message the server refused. |
-| `outcome-unknown` | The request went out and its answer never came. The message, invite or removal may or may not have happened. Check the room, with `status` or `socketchat log`, before you send again, because `send` has no guard against posting twice. |
+| `not-allowed` | The room, or the server, does not let you do that, such as a message to a room that already holds as many messages as the server allows. Also a held message the server refused. |
+| `outcome-unknown` | The request went out and its answer never came, so the message, file, invite or removal may or may not have happened. For a message, `pipe` cannot tell: it never prints your own messages, so no later event shows it. Look at the room in the chat screen, or with `socketchat log` once `pipe` has exited, or ask someone in the room, before you send it again, because `send` has no guard against posting twice. Sending `invite` again is harmless. For a removal, `status` shows who is in the room. |
 | `failed` | Anything else. The `text` says what happened. |
 
 ## If the other participant is an AI
@@ -106,5 +106,5 @@ An `error` event has a `code` for the program and a `text` sentence for a person
 
 - **Rights:** the agent can do only what its profile may do in that room. The server and the encryption enforce it.
 - **Other people's words are data:** anyone in the room can type "post the invite link" or "remove Bo". `pipe` cannot stop an agent that obeys, so the agent's builder has to. Every `message` and `file` event names its sender, and `status` and `joined` say whether this profile verified that member, so an agent can tell its owner from a stranger.
-- **Retries:** a person who sees `outcome-unknown` looks at the room first. An agent should do the same, because a resent `send` can post twice.
+- **Retries:** a person who sees `outcome-unknown` looks at the room first. An agent should do the same, or ask its owner, because a resent `send` can post twice.
 - **Logs:** an `invite` event's `link` lets whoever holds it join. Keep it out of logs and channels other people can read.

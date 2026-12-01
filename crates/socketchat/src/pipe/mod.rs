@@ -167,14 +167,14 @@ fn not_sent(id: Option<String>, why: &str) -> Out {
     )
 }
 
+/// The answer for a text whose post may have reached the room. The pipe
+/// never prints this profile's own messages, so nothing it prints later
+/// settles it.
+const SEND_UNKNOWN: &str = "The connection dropped while the message was going, so the pipe cannot tell whether it was sent, and it will not try again. No later event shows it, because the pipe does not print your own messages. To check, look at the room in the chat screen or with socketchat log once the pipe has exited, or ask someone in the room.";
+
 /// The answer for a text whose post may have reached the room.
 fn outcome_unknown(id: Option<String>) -> Out {
-    failed(
-        id,
-        "send",
-        ErrorCode::OutcomeUnknown,
-        "The connection dropped while the message was going, so it may or may not have been sent. It will not be tried again. Check the room (socketchat log) before you send it again.",
-    )
+    failed(id, "send", ErrorCode::OutcomeUnknown, SEND_UNKNOWN)
 }
 
 /// Sends a text. A room that limits fast posting holds it; this waits, as
@@ -248,13 +248,7 @@ async fn send(
                 Some(HeldEnd::Unknown) | None => outcome_unknown(id),
             })
         }
-        Err(e) => {
-            note_lost(c, roster, &e)?;
-            if post_outcome_unknown(&e) {
-                return Ok(outcome_unknown(id));
-            }
-            Ok(failed(id, "send", ErrorCode::Failed, &Fail::from(e).1))
-        }
+        Err(e) => command_failed(c, roster, id, "send", e, SEND_UNKNOWN),
     }
 }
 
@@ -307,7 +301,7 @@ async fn invite(
 
 /// The answer for an invite whose request went out and whose answer never
 /// came.
-const INVITE_UNKNOWN: &str = "The connection dropped while the invite was being made, so the server may or may not hold it. No link came back, so nobody can use it. Send invite again for a new link.";
+const INVITE_UNKNOWN: &str = "The connection dropped while the invite was being made. If the server made a link, it never came back, so nobody can use it. Asking again is harmless: send invite again for a new link.";
 
 /// A room's members and encryption, as `socketchat status --group` reads
 /// them from this profile.
@@ -484,9 +478,15 @@ async fn save(
             file: hex(&fid.0),
             path,
         }),
+        // Saving only reads, so no answer is unknown: a refusal is
+        // `not-allowed`, anything else `failed`.
         Err(e) => {
             note_lost(c, roster, &e)?;
-            Ok(failed(id, "save", ErrorCode::Failed, &Fail::from(e).1))
+            let code = match e {
+                CoreError::Net(NetError::Refused(_)) => ErrorCode::NotAllowed,
+                _ => ErrorCode::Failed,
+            };
+            Ok(failed(id, "save", code, &Fail::from(e).1))
         }
     }
 }

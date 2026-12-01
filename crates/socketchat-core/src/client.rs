@@ -2069,10 +2069,20 @@ impl Client {
             Ok(Response::Posted { seq }) => {
                 live.mls.merge_pending_commit(&self.prov).map_err(mls_err)?;
                 live.row.last_update_unix = now;
-                self.store.set_last_update(&gid, now)?;
                 self.overreach.remove(&gid);
                 self.note_own_entry(gid, seq);
-                self.mark_kept(gid, Some(seq))?;
+                // The change is in the room's log: failing to note it here
+                // is a warning, never an error that says it did not happen.
+                let noted = self
+                    .store
+                    .set_last_update(&gid, now)
+                    .and_then(|()| self.mark_kept(gid, Some(seq)));
+                if let Err(e) = noted {
+                    self.emit(Event::Warning(format!(
+                        "A change in {} went through, but this app could not note it: {e}",
+                        self.label(&gid)
+                    )));
+                }
                 Ok(Some(seq))
             }
             Err(CoreError::Net(
@@ -5101,7 +5111,15 @@ impl Client {
                 .remove_members(&self.prov, &live.row.key, &[idx])
                 .map_err(mls_err)?;
             if self.post_commit(gid, commit, None).await?.is_some() {
-                self.store.remove_member(&gid, member)?;
+                // The member is out of the room's log now: failing to note
+                // it here is a warning, never an error that says they stayed.
+                if let Err(e) = self.store.remove_member(&gid, member) {
+                    let who = self.name_for(&gid, member);
+                    self.emit(Event::Warning(format!(
+                        "{who} is out of {}, but this app could not update its list of members: {e}",
+                        self.label(&gid)
+                    )));
+                }
                 self.emit(Event::MembersChanged { group: gid });
                 return Ok(());
             }
@@ -6364,6 +6382,11 @@ impl Client {
     /// Makes the next write of a message to the profile fail.
     pub fn test_fail_next_message_write(&self) {
         self.store.test_fail_next_message_write();
+    }
+
+    /// Makes the next removal of a member from the profile's list fail.
+    pub fn test_fail_next_member_removal(&self) {
+        self.store.test_fail_next_member_removal();
     }
 
     /// Makes the next close this app finishes stop right after it posts

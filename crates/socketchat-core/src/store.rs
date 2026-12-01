@@ -430,6 +430,9 @@ pub struct Store {
     /// The next message write fails, for tests.
     #[cfg(feature = "test-hooks")]
     fail_next_message_write: std::cell::Cell<bool>,
+    /// The next removal of a member fails, for tests.
+    #[cfg(feature = "test-hooks")]
+    fail_next_member_removal: std::cell::Cell<bool>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -773,6 +776,8 @@ impl Store {
                 busy_next_checkpoint: std::cell::Cell::new(false),
                 #[cfg(feature = "test-hooks")]
                 fail_next_message_write: std::cell::Cell::new(false),
+                #[cfg(feature = "test-hooks")]
+                fail_next_member_removal: std::cell::Cell::new(false),
             },
             p,
         ))
@@ -818,6 +823,8 @@ impl Store {
                 busy_next_checkpoint: std::cell::Cell::new(false),
                 #[cfg(feature = "test-hooks")]
                 fail_next_message_write: std::cell::Cell::new(false),
+                #[cfg(feature = "test-hooks")]
+                fail_next_member_removal: std::cell::Cell::new(false),
             },
             p,
         ))
@@ -1612,6 +1619,11 @@ impl Store {
     }
 
     pub fn remove_member(&self, g: &GroupId, key: &Key) -> Result<(), CoreError> {
+        // A real write error, from a table that is not there.
+        #[cfg(feature = "test-hooks")]
+        if self.fail_next_member_removal.take() {
+            self.conn.execute("DELETE FROM no_such_table WHERE 1", [])?;
+        }
         self.conn.execute(
             "DELETE FROM members WHERE group_id = ?1 AND group_key = ?2",
             params![g.0.as_slice(), key.0.as_slice()],
@@ -2194,6 +2206,12 @@ impl Store {
     #[cfg(feature = "test-hooks")]
     pub fn test_fail_next_message_write(&self) {
         self.fail_next_message_write.set(true);
+    }
+
+    /// Makes the next [`Store::remove_member`] fail, as a full disk would.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_fail_next_member_removal(&self) {
+        self.fail_next_member_removal.set(true);
     }
 
     /// Whether a room has an `ended_rooms` row.
