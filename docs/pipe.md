@@ -60,7 +60,7 @@ Example:
 
 ## Events
 
-Events that answer a command repeat its `id` when it had one.
+Events that answer a command repeat its `id` when it had one. Later versions may add events, and fields to events, so a program should skip any `ev` it does not know and ignore any field it does not know.
 
 | `ev` | Fields | When |
 |---|---|---|
@@ -76,6 +76,12 @@ Events that answer a command repeat its `id` when it had one.
 | `file` | `group`, `from`, `file`, `name`, `size`, `mime` | Someone offered a file. Pass its `file` to `save`. `mime` is the sender's word for the kind of file. |
 | `joined` | `group`, `name`, `verified` | A member appeared in a room. |
 | `left` | `group`, `name` | A member left a room. |
+| `room` | `group`, `verified` | This profile is in a new room, such as one it asked to join before `pipe` started. `verified` is true when the invite checked out and its inviter confirmed it; when false, an `invite_confirmed` may follow. |
+| `renamed` | `group`, `old` | A room has a new name, in `group`. `old` is the name it had. Every later event uses the new name. |
+| `topic` | `group`, `text` | A room's topic was set, or cleared when `text` is empty. |
+| `settings` | `group`, `slow_secs`, `invite` | An admin changed a room's settings. `slow_secs` is how long each member who is not an admin waits between messages, 0 when slow mode is off. `invite` is `admins` or `anyone`: who may make invite links. |
+| `close_vote` | `group` | An admin voted on closing the room. If the room closes, `closed` follows. |
+| `invite_confirmed` | `group`, `name` | `name`, who invited this profile into the room, confirmed it, so the join now counts as verified. |
 | `warning` | `text` | Something you should know about, such as a failed write to your own log. |
 | `disconnected` | `server` | The connection to a server dropped. `server` is its host, with `:port` when the port is not 7444. It prints once per outage of that server. |
 | `reconnected` | `server` | The connection to that server is back. |

@@ -1365,3 +1365,96 @@ fn pipe_send_the_server_refuses_is_not_allowed() {
     }
     panic!("the room never filled");
 }
+
+/// What a room change done through core, as the CLI cannot, asks for.
+enum Change<'a> {
+    Rename(&'a str),
+    SlowMode(u32),
+}
+
+/// Makes `change` to room `room` as the profile in `home`, through core:
+/// the CLI has no command for it.
+fn change_as(home: &Path, room: &str, change: Change) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = socketchat_core::client::Client::open(home, pass())
+            .await
+            .unwrap();
+        c.sync().await.unwrap();
+        let gid = c
+            .groups()
+            .into_iter()
+            .find(|g| g.name == room)
+            .unwrap_or_else(|| panic!("no room called {room}"))
+            .id;
+        match change {
+            Change::Rename(to) => c.rename_room(gid, to).await.unwrap(),
+            Change::SlowMode(secs) => c.set_slow_mode(gid, secs).await.unwrap(),
+        }
+    });
+}
+
+#[test]
+fn pipe_reports_a_new_room_and_its_changes() {
+    let (_s, home, ada) = ada_on_server();
+    let o = run(&ada, &["new", "Book club"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&ada, &["invite", "--group", "Book club"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let link = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    // Bo asks to join; Ada's app lets him in while his pipe runs.
+    let bo = home.path().join("bo");
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    // Commands are read after the first sync.
+    p.send(r#"{"op":"status","id":"s","group":"Book club"}"#);
+    let e = answer_to(&mut p, "s", SECS);
+    assert_eq!(e["code"], "no-such-group", "not in yet: {e}");
+    let o = run(&ada, &["sync"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let room = p.wait_for("room", SECS);
+    assert_eq!(room["group"], "Book club", "{room}");
+    // Ada's app confirms the invite once it sees Bo's profile, which can
+    // be before or after Bo's app reports the join.
+    if room["verified"] == false {
+        let c = p.wait_for("invite_confirmed", SECS);
+        assert_eq!(
+            c,
+            serde_json::json!({"ev":"invite_confirmed","group":"Book club","name":"ada"})
+        );
+    } else {
+        assert_eq!(room["verified"], true, "{room}");
+    }
+    change_as(&ada, "Book club", Change::Rename("Readers"));
+    let r = p.wait_for("renamed", SECS);
+    assert_eq!(
+        r,
+        serde_json::json!({"ev":"renamed","group":"Readers","old":"Book club"})
+    );
+    let o = run(
+        &ada,
+        &["topic", "--group", "Readers", "Chapter 3 on Friday"],
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let t = p.wait_for("topic", SECS);
+    assert_eq!(
+        t,
+        serde_json::json!({"ev":"topic","group":"Readers","text":"Chapter 3 on Friday"})
+    );
+    change_as(&ada, "Readers", Change::SlowMode(30));
+    let st = p.wait_for("settings", SECS);
+    assert_eq!(
+        st,
+        serde_json::json!({"ev":"settings","group":"Readers","slow_secs":30,"invite":"anyone"})
+    );
+    // Every later event uses the new name.
+    let o = run(&ada, &["send", "--group", "Readers", "see you there"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let m = p.wait_for("message", SECS);
+    assert_eq!(m["group"], "Readers", "{m}");
+}

@@ -178,6 +178,27 @@ pub enum Out {
     },
     /// A member left a room.
     Left { group: String, name: String },
+    /// This profile is in a new room. `verified` is whether the invite
+    /// that brought it in checked out and its inviter is confirmed; one
+    /// that waits for its inviter gets `invite_confirmed` later.
+    Room { group: String, verified: bool },
+    /// A room has a new name, in `group`; `old` is the name it had.
+    Renamed { group: String, old: String },
+    /// A room's topic was set, or cleared when `text` is empty.
+    Topic { group: String, text: String },
+    /// An admin changed a room's settings. `slow_secs` is how long each
+    /// member who is not an admin waits between posts (0 is off), and
+    /// `invite` is who may invite: `admins` or `anyone`.
+    Settings {
+        group: String,
+        slow_secs: u32,
+        invite: String,
+    },
+    /// An admin voted on closing a room.
+    CloseVote { group: String },
+    /// The person who invited this profile into a room confirmed it, so
+    /// the join now counts as verified.
+    InviteConfirmed { group: String, name: String },
     /// Something the person should know about.
     Warning { text: String },
     /// The connection to a server dropped. `server` names it as the
@@ -396,6 +417,57 @@ mod tests {
             }),
             "{\"ev\":\"held\",\"id\":\"4\",\"group\":\"Demo\",\"wait_secs\":9}\n"
         );
+    }
+
+    #[test]
+    fn room_events_use_the_documented_field_names() {
+        let cases = [
+            (
+                Out::Room {
+                    group: "Book club".into(),
+                    verified: false,
+                },
+                r#"{"ev":"room","group":"Book club","verified":false}"#,
+            ),
+            (
+                Out::Renamed {
+                    group: "Book club".into(),
+                    old: "Books".into(),
+                },
+                r#"{"ev":"renamed","group":"Book club","old":"Books"}"#,
+            ),
+            (
+                Out::Topic {
+                    group: "Demo".into(),
+                    text: "".into(),
+                },
+                r#"{"ev":"topic","group":"Demo","text":""}"#,
+            ),
+            (
+                Out::Settings {
+                    group: "Demo".into(),
+                    slow_secs: 30,
+                    invite: "admins".into(),
+                },
+                r#"{"ev":"settings","group":"Demo","slow_secs":30,"invite":"admins"}"#,
+            ),
+            (
+                Out::CloseVote {
+                    group: "Demo".into(),
+                },
+                r#"{"ev":"close_vote","group":"Demo"}"#,
+            ),
+            (
+                Out::InviteConfirmed {
+                    group: "Demo".into(),
+                    name: "Ada".into(),
+                },
+                r#"{"ev":"invite_confirmed","group":"Demo","name":"Ada"}"#,
+            ),
+        ];
+        for (out, want) in cases {
+            assert_eq!(line(&out), format!("{want}\n"));
+        }
     }
 
     #[test]

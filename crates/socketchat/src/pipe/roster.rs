@@ -25,6 +25,9 @@ struct Seen {
 /// sync that failed, when the next may start.
 pub(super) struct Roster {
     rooms: HashMap<GroupId, Vec<Seen>>,
+    /// Each room's name as the pipe last printed it, so a new name prints
+    /// once as `renamed`.
+    names: HashMap<GroupId, String>,
     pub(super) links: Links,
     /// After a sync that failed, the next waits until then, so a sync that
     /// keeps failing never spins.
@@ -61,9 +64,31 @@ impl Roster {
     pub(super) fn of(c: &Client) -> Roster {
         Roster {
             rooms: Roster::members(c),
+            names: c
+                .groups()
+                .into_iter()
+                .filter(|g| !g.left)
+                .map(|g| (g.id, group_name(c, g.id)))
+                .collect(),
             links: Links::new(),
             rest_until: None,
         }
+    }
+
+    /// The `renamed` event for room `gid`, if its name changed since the
+    /// pipe last printed it. A room the pipe has not seen yet is taken as
+    /// it is.
+    pub(super) fn renamed(&mut self, c: &Client, gid: GroupId) -> Option<Out> {
+        let now = group_name(c, gid);
+        match self.names.insert(gid, now.clone()) {
+            Some(old) if old != now => Some(Out::Renamed { group: now, old }),
+            _ => None,
+        }
+    }
+
+    /// Notes the name a new room is printed with.
+    pub(super) fn entered(&mut self, c: &Client, gid: GroupId) {
+        self.names.insert(gid, group_name(c, gid));
     }
 
     /// `joined` and `left` events for what changed since the last call. A

@@ -2,9 +2,10 @@
 //! lines on stdout, who came and went, and the read marks for what it
 //! printed.
 
-use socketchat_core::client::{Client, Event};
+use socketchat_core::client::{Client, Event, Verification};
 use socketchat_core::files::FileOffer;
 use socketchat_core::sanitize::{clean_name, clean_text};
+use socketchat_core::settings::WhoCanInvite;
 use socketchat_proto::msg::GroupId;
 
 use super::emit;
@@ -14,13 +15,67 @@ use crate::{group_name, Fail};
 
 /// The events the client kept, as events to print, and for each message
 /// among them its room and `seq`, to mark read once it is printed. The
-/// third list is the rooms that ended.
-fn outs(c: &Client, events: Vec<Event>) -> (Vec<Out>, Vec<(GroupId, u64)>, Vec<GroupId>) {
+/// third list is the rooms that ended. A new room and a new name print
+/// before everything else in the batch, so every event after them uses
+/// the room's current name.
+fn outs(
+    c: &Client,
+    roster: &mut Roster,
+    events: Vec<Event>,
+) -> (Vec<Out>, Vec<(GroupId, u64)>, Vec<GroupId>) {
     let mut closed: Vec<GroupId> = Vec::new();
+    let mut first = Vec::new();
     let mut outs = Vec::new();
     let mut read = Vec::new();
+    // Rooms whose topic or settings already printed in this batch: each
+    // prints the room's state now, so once is enough.
+    let mut topics: Vec<GroupId> = Vec::new();
+    let mut settings: Vec<GroupId> = Vec::new();
     for e in events {
         match e {
+            Event::Joined {
+                group,
+                verification,
+            } => {
+                roster.entered(c, group);
+                first.push(Out::Room {
+                    group: group_name(c, group),
+                    verified: matches!(verification, Verification::Verified),
+                });
+            }
+            Event::GroupRenamed { group } => {
+                if let Some(out) = roster.renamed(c, group) {
+                    first.push(out);
+                }
+            }
+            Event::TopicChanged { group } if !topics.contains(&group) => {
+                topics.push(group);
+                outs.push(Out::Topic {
+                    group: group_name(c, group),
+                    text: c.topic(group).map(|t| t.text).unwrap_or_default(),
+                });
+            }
+            Event::SettingsChanged { group } if !settings.contains(&group) => {
+                settings.push(group);
+                if let Some(s) = c.room_settings(group) {
+                    outs.push(Out::Settings {
+                        group: group_name(c, group),
+                        slow_secs: s.slow_secs,
+                        invite: match s.invite {
+                            WhoCanInvite::Admins => "admins",
+                            WhoCanInvite::Anyone => "anyone",
+                        }
+                        .into(),
+                    });
+                }
+            }
+            Event::CloseVote { group, .. } => outs.push(Out::CloseVote {
+                group: group_name(c, group),
+            }),
+            Event::InviteConfirmed { group, inviter } => outs.push(Out::InviteConfirmed {
+                group: group_name(c, group),
+                name: clean_name(&inviter),
+            }),
             Event::Message { group, line } => {
                 read.push((group, line.seq));
                 outs.push(Out::Message {
@@ -65,7 +120,8 @@ fn outs(c: &Client, events: Vec<Event>) -> (Vec<Out>, Vec<(GroupId, u64)>, Vec<G
             _ => {}
         }
     }
-    (outs, read, closed)
+    first.append(&mut outs);
+    (first, read, closed)
 }
 
 /// Who offered `file` in room `gid`, as the profile names them.
@@ -102,7 +158,7 @@ pub(super) fn print(c: &mut Client, roster: &mut Roster, events: Vec<Event>) -> 
     for out in roster.links.update(c) {
         emit(&out)?;
     }
-    let (outs, read, closed) = outs(c, events);
+    let (outs, read, closed) = outs(c, roster, events);
     for out in outs {
         emit(&out)?;
     }
