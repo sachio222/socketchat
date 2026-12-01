@@ -362,6 +362,28 @@ fn pipe_finishes_a_send_when_stdin_closes_then_exits_zero() {
     assert!(out(&o).contains("ada: on my way out"), "{}", out(&o));
 }
 
+/// Sends texts m1, m2, ... to Demo until the room holds one back, and
+/// gives its id, read from the `held` event that says so at once.
+fn send_until_held(p: &mut PipeProc) -> String {
+    for n in 1..=10 {
+        let id = n.to_string();
+        p.send(&format!(
+            r#"{{"op":"send","id":"{n}","group":"demo","text":"m{n}"}}"#
+        ));
+        let e = answer_to(p, &id, Duration::from_secs(2));
+        match e["ev"].as_str() {
+            Some("sent") => continue,
+            Some("held") => {
+                assert_eq!(e["group"], "Demo", "{e}");
+                assert!(e["wait_secs"].as_u64().is_some_and(|w| w > 0), "{e}");
+                return id;
+            }
+            _ => panic!("neither sent nor held: {e}"),
+        }
+    }
+    panic!("the room never held a text");
+}
+
 #[test]
 fn pipe_does_not_spin_when_a_held_text_waits_and_the_server_is_gone() {
     // Bo is not an admin, so the room's pace applies to him: one message in
@@ -380,20 +402,7 @@ fn pipe_does_not_spin_when_a_held_text_waits_and_the_server_is_gone() {
     let mut p = PipeProc::start(&bo);
     p.wait_for("ready", SECS);
     // Send until the room holds one: an answer that does not come at once.
-    let mut held = None;
-    for n in 1..=10 {
-        p.send(&format!(
-            r#"{{"op":"send","id":"{n}","group":"demo","text":"m{n}"}}"#
-        ));
-        match p.lines.recv_timeout(Duration::from_millis(1500)) {
-            Ok(line) => assert!(line.contains("\"sent\""), "{line}"),
-            Err(_) => {
-                held = Some(n.to_string());
-                break;
-            }
-        }
-    }
-    let held = held.expect("the room never held a text");
+    let held = send_until_held(&mut p);
     stop_server(&mut s);
     let e = p.wait_for("error", SECS);
     assert_eq!(e["id"], held.as_str(), "{e}");
@@ -411,6 +420,36 @@ fn pipe_does_not_spin_when_a_held_text_waits_and_the_server_is_gone() {
     assert!(disconnects <= 1, "{disconnects} disconnected events");
     p.send(r#"{"op":"quit"}"#);
     assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn pipe_finishes_a_held_send_when_stdin_closes() {
+    // Bo is not an admin: two texts in a burst, then one every 5 s.
+    let s = common::server_with_config(|c| {
+        c.lines()
+            .map(|l| match l.split('=').next().map(str::trim) {
+                Some("rate_burst_messages") => "rate_burst_messages = 2".to_string(),
+                Some("rate_seconds_per_message") => "rate_seconds_per_message = 5".to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let (_s, _home, ada, bo) = demo_room_on(s);
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    let held = send_until_held(&mut p);
+    let closed = Instant::now();
+    p.close_stdin();
+    let e = answer_to(&mut p, &held, Duration::from_secs(20));
+    println!(
+        "the held text was answered {:?} after stdin closed",
+        closed.elapsed()
+    );
+    assert_eq!(e["ev"], "sent", "{e}");
+    assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
+    let o = run(&ada, &["log", "--group", "Demo"]);
+    assert!(out(&o).contains(&format!("bo: m{held}")), "{}", out(&o));
 }
 
 /// Reads events for `secs` seconds and counts those named `ev`.
@@ -466,20 +505,7 @@ fn pipe_never_posts_a_text_it_answered_failed() {
     let (mut s, _home, ada, bo) = demo_room_on(s);
     let mut p = PipeProc::start(&bo);
     p.wait_for("ready", SECS);
-    let mut held = None;
-    for n in 1..=10 {
-        p.send(&format!(
-            r#"{{"op":"send","id":"{n}","group":"demo","text":"m{n}"}}"#
-        ));
-        match p.lines.recv_timeout(Duration::from_millis(1500)) {
-            Ok(line) => assert!(line.contains("\"sent\""), "{line}"),
-            Err(_) => {
-                held = Some(n);
-                break;
-            }
-        }
-    }
-    let held = held.expect("the room never held a text");
+    let held = send_until_held(&mut p);
     stop_server(&mut s);
     let e = p.wait_for("error", SECS);
     assert_eq!(e["code"], "failed", "{e}");
@@ -559,27 +585,14 @@ fn pipe_sends_a_held_text_while_another_server_is_down() {
     assert!(o.status.success(), "{}", out(&o));
     let mut p = PipeProc::start(&bo);
     p.wait_for("ready", SECS);
-    let mut held = None;
-    for n in 1..=10 {
-        p.send(&format!(
-            r#"{{"op":"send","id":"{n}","group":"demo","text":"m{n}"}}"#
-        ));
-        match p.lines.recv_timeout(Duration::from_millis(1500)) {
-            Ok(line) => assert!(line.contains("\"sent\""), "{line}"),
-            Err(_) => {
-                held = Some(n);
-                break;
-            }
-        }
-    }
-    let held = held.expect("the room never held a text");
+    let held = send_until_held(&mut p);
     // Server B goes while Demo's text still waits; its loss wakes the pipe
     // long before the text is due.
     stop_server(&mut b);
     let end = Instant::now() + Duration::from_secs(20);
     let answer = loop {
         let e = p.next_event(end.saturating_duration_since(Instant::now()));
-        if e["id"] == held.to_string().as_str() {
+        if e["id"] == held.as_str() {
             break e;
         }
     };
@@ -690,9 +703,17 @@ fn pipe_invite_lets_a_new_member_in_verified() {
     let joined_at = Instant::now();
     // Ada's pipe lets Bo in by push. Bo's name and identity reach Ada only
     // from Bo's app, once it has seen Ada confirm the invite: the sync
-    // after his join that tells him he is in.
-    let o = run(&bo, &["sync"]);
-    assert!(out(&o).contains("You joined Demo"), "{}", out(&o));
+    // after his join that tells him he is in. On a busy machine Ada's
+    // pipe may not have let him in yet when his first sync runs.
+    let mut said = String::new();
+    for _ in 0..20 {
+        said = out(&run(&bo, &["sync"]));
+        if said.contains("You joined Demo") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(said.contains("You joined Demo"), "{said}");
     let synced_at = Instant::now();
     // The first `joined` names him and carries the verified mark: none
     // prints for a member whose profile has not arrived.

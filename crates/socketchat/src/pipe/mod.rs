@@ -213,7 +213,13 @@ async fn send(
             ErrorCode::Failed,
             "There is no text to send.",
         )),
-        Ok(SendOutcome::Held { .. }) => {
+        Ok(SendOutcome::Held { wait_secs }) => {
+            // Said at once, so the program knows why the answer waits.
+            emit(&Out::Held {
+                id: id.clone(),
+                group: group_name(c, gid),
+                wait_secs,
+            })?;
             let mut end = None;
             while c.held(gid) > 0 {
                 rest(c, roster.rest_until, IDLE_PIPE).await;

@@ -49,7 +49,7 @@ Every command except `quit` may also carry `id`.
 - `dir` in `save` must be a folder that exists. The file is saved there under a new name if one with its name is there already, and never replaces a file.
 - `path` in `send_file` is used as given. A photo Socketchat can clean keeps no location or device data, but a video, or a photo it cannot clean, goes out as it is, and `pipe` does not ask first.
 - `member` in `remove` is a name. When two members share it, the error asks for the name with the start of the key, as `bo#1a2b`.
-- A message that the room's posting limit holds back is answered when it goes out, as `sent`, or as an `error` if it never does.
+- A message that the room's posting limit holds back gets a `held` event at once, with the same `id` and `wait_secs`, about how long it waits. Its answer, `sent` or an `error`, comes when it goes or fails. A room's slow mode can make that wait up to six hours, and while a message is held, the commands after it wait their turn and are read only once it is answered. Closing standard input during a hold does not cancel it: `pipe` exits once the held message has gone or failed.
 
 Example:
 
@@ -66,6 +66,7 @@ Events that answer a command repeat its `id` when it had one.
 |---|---|---|
 | `ready` | `name`, `version` | First line, once the profile is open. |
 | `sent` | `group`, `seq` | A text went out. `seq` is its place in the room. |
+| `held` | `group`, `wait_secs` | The room's posting limit holds a `send` back for about `wait_secs` seconds. Its answer comes later. |
 | `sent_file` | `group`, `file`, `name`, `size` | A file went out. `size` is in bytes. |
 | `saved` | `group`, `file`, `path` | A file was saved at `path`. |
 | `invite` | `group`, `link` | An invite link was made. Anyone who holds the link can join. |

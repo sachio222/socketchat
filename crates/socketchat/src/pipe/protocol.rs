@@ -103,6 +103,15 @@ pub enum Out {
         group: String,
         seq: u64,
     },
+    /// The room's posting limit holds a text back for about `wait_secs`.
+    /// Its answer, `sent` or an `error`, comes when it goes or fails; until
+    /// then later commands wait their turn.
+    Held {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        group: String,
+        wait_secs: u64,
+    },
     /// A file went out.
     SentFile {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -374,6 +383,18 @@ mod tests {
                 notice: false
             }),
             "{\"ev\":\"message\",\"group\":\"Demo\",\"from\":\"bo\",\"text\":\"hi\",\"at\":1700000000,\"seq\":5,\"notice\":false}\n"
+        );
+    }
+
+    #[test]
+    fn held_event_echoes_the_id_and_says_how_long() {
+        assert_eq!(
+            line(&Out::Held {
+                id: Some("4".into()),
+                group: "Demo".into(),
+                wait_secs: 9
+            }),
+            "{\"ev\":\"held\",\"id\":\"4\",\"group\":\"Demo\",\"wait_secs\":9}\n"
         );
     }
 
