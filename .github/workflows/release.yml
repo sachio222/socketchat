@@ -27,6 +27,9 @@
 #   is checked out without keeping credentials. That job also drops the
 #   formula's version line and adds a test block, so the formula passes
 #   `brew audit --strict`, and commits as github-actions[bot]
+# * host hashes the bare socketchat binary of each Linux archive with
+#   scripts/binary-sha256.sh and releases socketchat-<target>.binary.sha256
+#   beside it, before attestation, so socketchat.org can check what it serves
 # * one run per tag: a concurrency group on the tag cancels a run already
 #   in progress, because GitHub can start the workflow twice for one tag
 #   push and the second run would fail to create a release that exists
@@ -334,6 +337,16 @@ jobs:
         run: |
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
+      # The site checks the bare binary, not the archive, so publish its
+      # SHA-256 beside each Linux archive. Written into artifacts/ so the
+      # release step uploads them in the same call and Attest covers them.
+      - name: Hash the Linux binaries
+        env:
+          LINUX_TARGETS: "aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"
+        run: |
+          for target in $LINUX_TARGETS; do
+            sh scripts/binary-sha256.sh "artifacts/socketchat-${target}.tar.xz" "artifacts/socketchat-${target}.binary.sha256"
+          done
       - name: Attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:

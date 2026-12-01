@@ -225,6 +225,7 @@ jobs:
           persist-credentials: false
       - run: sh scripts/workflow-check-test.sh
       - run: sh scripts/release-binary-check-test.sh
+      - run: sh scripts/binary-sha256-test.sh
       - run: sh scripts/workflow-check.sh .github/workflows/*.yml
 
   aarch64:
