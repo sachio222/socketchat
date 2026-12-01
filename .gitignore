@@ -3,3 +3,6 @@
 /fuzz/corpus
 /fuzz/artifacts
 .DS_Store
+
+# Scratch workspaces for agent-run plans
+/.superpowers/
