@@ -288,6 +288,7 @@ fn event_group(e: &Event) -> Option<GroupId> {
         | Event::SettingsChanged { group }
         | Event::TopicChanged { group }
         | Event::NotSent { group, .. }
+        | Event::HeldEnded { group, .. }
         | Event::NameChanged { group, .. }
         | Event::Left { group, .. }
         | Event::FileOffered { group, .. }

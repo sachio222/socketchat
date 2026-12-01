@@ -76,6 +76,9 @@ pub enum ErrorCode {
     FileTooLarge,
     /// The room does not let you do that.
     NotAllowed,
+    /// A post went out and its answer never came, so the room may or may
+    /// not hold the text.
+    OutcomeUnknown,
     /// Anything else.
     Failed,
 }
@@ -367,6 +370,16 @@ mod tests {
                 notice: false
             }),
             "{\"ev\":\"message\",\"group\":\"Demo\",\"from\":\"bo\",\"text\":\"hi\",\"at\":1700000000,\"seq\":5,\"notice\":false}\n"
+        );
+    }
+
+    #[test]
+    fn outcome_unknown_is_kebab_case() {
+        let e = Out::error(None, Some("send"), ErrorCode::OutcomeUnknown, "x");
+        assert!(
+            line(&e).contains("\"code\":\"outcome-unknown\""),
+            "{}",
+            line(&e)
         );
     }
 }

@@ -388,8 +388,31 @@ struct HeldText {
     due_unix: u64,
 }
 
+/// How a text the room's pace held back ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldEnd {
+    /// It went out, as entry `seq` of the room's log.
+    Posted { seq: u64 },
+    /// The server refused it, or the room ended. It was not sent. The text
+    /// says why.
+    Refused(String),
+    /// It was dropped before any post was tried. It was not sent. The text
+    /// says why.
+    NotSent(String),
+    /// A post was tried and its answer never came, so the room may or may
+    /// not hold it. It is dropped and never tried again; check the room
+    /// before sending it again.
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A text the room's pace held back reached its end. One event per
+    /// held text, in the order they were held.
+    HeldEnded {
+        group: GroupId,
+        end: HeldEnd,
+    },
     Joined {
         group: GroupId,
         verification: Verification,
@@ -518,7 +541,7 @@ pub const MAX_MLS_BYTES: usize = 1_047_552;
 /// group or one request going wrong.
 /// `Unsupported` is left out on purpose: the connection is fine, one
 /// request needs a newer server.
-fn connection_lost(e: &CoreError) -> bool {
+pub fn connection_lost(e: &CoreError) -> bool {
     matches!(
         e,
         CoreError::Unreachable { .. }
@@ -531,6 +554,16 @@ fn connection_lost(e: &CoreError) -> bool {
                     | NetError::Version(_)
                     | NetError::Busy(_)
             )
+    )
+}
+
+/// Whether a failed post may still have reached the server: the request
+/// went out and no answer came back. Failing to connect at all is not
+/// this: nothing was sent then.
+pub fn post_outcome_unknown(e: &CoreError) -> bool {
+    matches!(
+        e,
+        CoreError::Net(NetError::Disconnected | NetError::Io(_) | NetError::Timeout)
     )
 }
 
@@ -4398,7 +4431,7 @@ impl Client {
             });
         }
         match self.post_text(gid, &text).await {
-            Ok(()) => Ok(SendOutcome::Sent),
+            Ok(_) => Ok(SendOutcome::Sent),
             Err(CoreError::Net(NetError::SlowDown { retry_after_ms })) => {
                 let wait_secs = crate::net::wait_secs(retry_after_ms);
                 let due_unix = self.now() + wait_secs;
@@ -4467,6 +4500,10 @@ impl Client {
             let here = self.groups.get(&gid).map(|l| l.row.server_id);
             if here.is_none() {
                 self.held.remove(i);
+                self.emit(Event::HeldEnded {
+                    group: gid,
+                    end: HeldEnd::Refused("You are no longer in that room.".into()),
+                });
                 continue;
             }
             let skip = only.is_some_and(|g| g != gid)
@@ -4483,19 +4520,47 @@ impl Client {
             if self.held[i].members != self.member_keys(gid) {
                 self.held.remove(i);
                 self.emit(Event::NotSent { group: gid, text });
+                self.emit(Event::HeldEnded {
+                    group: gid,
+                    end: HeldEnd::NotSent("the people in this room changed while it waited".into()),
+                });
                 continue;
             }
             match self.post_text(gid, &text).await {
-                Ok(()) => {
+                Ok(seq) => {
                     self.held.remove(i);
+                    self.emit(Event::HeldEnded {
+                        group: gid,
+                        end: HeldEnd::Posted { seq },
+                    });
                 }
                 Err(CoreError::Net(NetError::SlowDown { retry_after_ms })) => {
                     self.held[i].due_unix = now + crate::net::wait_secs(retry_after_ms);
                     waiting.insert(gid);
                     i += 1;
                 }
+                Err(e) if post_outcome_unknown(&e) => {
+                    // The server may have taken it: trying again could post
+                    // it twice. Say so, and let the person decide.
+                    self.held.remove(i);
+                    let short: String = text.chars().take(40).collect();
+                    let more = if text.chars().count() > 40 { "..." } else { "" };
+                    self.emit(Event::Warning(format!(
+                        "Could not tell whether your message \"{short}{more}\" was sent in {}. Check the room before you send it again.",
+                        self.label(&gid)
+                    )));
+                    self.emit(Event::HeldEnded {
+                        group: gid,
+                        end: HeldEnd::Unknown,
+                    });
+                    for h in self.held.iter_mut() {
+                        h.due_unix = h.due_unix.max(now + 5);
+                    }
+                    return Err(e);
+                }
                 Err(e) if connection_lost(&e) => {
-                    // Tried again a little later, not in a tight loop.
+                    // Nothing went out. Tried again a little later, not in
+                    // a tight loop.
                     for h in self.held.iter_mut() {
                         h.due_unix = h.due_unix.max(now + 5);
                     }
@@ -4509,6 +4574,10 @@ impl Client {
                         "Could not send your message \"{short}{more}\" in {}: {e}",
                         self.label(&gid)
                     )));
+                    self.emit(Event::HeldEnded {
+                        group: gid,
+                        end: HeldEnd::Refused(e.to_string()),
+                    });
                 }
             }
         }
@@ -4516,7 +4585,7 @@ impl Client {
     }
 
     /// Posts a text and records it as sent.
-    async fn post_text(&mut self, gid: GroupId, text: &str) -> Result<(), CoreError> {
+    async fn post_text(&mut self, gid: GroupId, text: &str) -> Result<u64, CoreError> {
         let text = text.to_string();
         // A message can go out while a commit waits to be confirmed.
         if self.holds_commit(&gid) {
@@ -4530,7 +4599,7 @@ impl Client {
         self.store
             .add_message(&gid, seq, me.as_ref(), kind::TEXT, &text, now)?;
         self.store.set_seen_seq(&gid, seq)?;
-        Ok(())
+        Ok(seq)
     }
 
     // ---------- room settings ----------

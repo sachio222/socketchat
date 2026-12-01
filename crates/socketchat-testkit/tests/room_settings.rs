@@ -1,11 +1,11 @@
 //! A room's own settings from the apps' side: who can bring people in,
 //! slow mode, and how apps hold a message the server says came too fast.
 
-use socketchat_core::client::{Event, SendOutcome};
+use socketchat_core::client::{post_outcome_unknown, Event, HeldEnd, SendOutcome};
 use socketchat_core::settings::{RoomSettings, WhoCanInvite};
 use socketchat_core::CoreError;
 use socketchat_proto::msg::GroupId;
-use socketchat_testkit::{drain, settle, TestClient, TestServer};
+use socketchat_testkit::{drain, settle, CutProxy, TestClient, TestServer};
 
 fn texts(c: &TestClient, g: GroupId) -> Vec<String> {
     c.messages(g, 200)
@@ -355,6 +355,152 @@ async fn a_dropped_held_text_is_never_sent() {
     a.sync().await.unwrap();
     assert!(texts(&a, g).is_empty(), "{:?}", texts(&a, g));
     assert!(texts(&b, g).is_empty());
+}
+
+/// What happened to each held text, from the events.
+fn ends(events: &[Event], g: GroupId) -> Vec<HeldEnd> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::HeldEnded { group, end } if *group == g => Some(end.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A held text that goes out is reported as posted, with its place in the
+/// room's log.
+#[tokio::test]
+async fn a_held_text_that_goes_is_reported_posted_with_its_seq() {
+    let (s, g, _a, mut b) = tight_pair().await;
+    drain(&mut b).await;
+    assert!(matches!(
+        b.send_text(g, "one").await.unwrap(),
+        SendOutcome::Held { .. }
+    ));
+    s.handle.advance_clock(60);
+    b.advance_clock(60);
+    b.sync().await.unwrap();
+    let seq = b.messages(g, 1)[0].seq;
+    assert_eq!(ends(&drain(&mut b).await, g), vec![HeldEnd::Posted { seq }]);
+}
+
+/// A held text the server then refuses is reported refused, and is gone.
+#[tokio::test]
+async fn a_held_text_the_server_refuses_is_reported_refused() {
+    let (s, g, a, mut b) = tight_pair().await;
+    drop(a);
+    drain(&mut b).await;
+    assert!(matches!(
+        b.send_text(g, "one").await.unwrap(),
+        SendOutcome::Held { .. }
+    ));
+    b.test_refuse_posts(g);
+    s.handle.advance_clock(60);
+    b.advance_clock(60);
+    b.sync().await.unwrap();
+    let got = ends(&drain(&mut b).await, g);
+    assert!(matches!(got.as_slice(), [HeldEnd::Refused(_)]), "{got:?}");
+    assert_eq!(b.held(g), 0);
+}
+
+/// A held text whose room changed is reported not sent.
+#[tokio::test]
+async fn a_held_text_for_a_room_that_changed_is_reported_not_sent() {
+    let (s, g, mut a, mut b) = tight_pair().await;
+    let mut c = TestClient::new(&s, "Cy").await;
+    drain(&mut b).await;
+    assert!(matches!(
+        b.send_text(g, "one").await.unwrap(),
+        SendOutcome::Held { .. }
+    ));
+    c.join(&a.invite(Some(g), false).await.unwrap().0)
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c]).await;
+    s.handle.advance_clock(60);
+    b.advance_clock(60);
+    b.sync().await.unwrap();
+    let got = ends(&drain(&mut b).await, g);
+    assert!(matches!(got.as_slice(), [HeldEnd::NotSent(_)]), "{got:?}");
+}
+
+/// While the server cannot be reached nothing is tried and nothing is
+/// reported: the text waits, and `drop_held` makes "not sent" true.
+#[tokio::test]
+async fn a_held_text_waits_unreported_while_the_server_is_gone() {
+    let (s, g, _a, mut b) = tight_pair().await;
+    drain(&mut b).await;
+    assert!(matches!(
+        b.send_text(g, "one").await.unwrap(),
+        SendOutcome::Held { .. }
+    ));
+    s.handle.shutdown();
+    b.advance_clock(60);
+    let _ = b.sync().await;
+    assert!(ends(&drain(&mut b).await, g).is_empty());
+    assert_eq!(b.held(g), 1);
+    assert_eq!(b.drop_held(g), 1);
+}
+
+/// A post whose answer is lost may be in the room: the text is reported
+/// unknown, dropped, and not tried again.
+#[tokio::test]
+async fn a_held_text_whose_answer_is_lost_is_reported_unknown_and_not_retried() {
+    let s = TestServer::start_with(|c| {
+        c.rate_burst_messages = 2;
+        c.rate_seconds_per_message = 5;
+    })
+    .await;
+    let mut a = TestClient::new(&s, "Ada").await;
+    let g = a.create_group("Room").await.unwrap();
+    let proxy = CutProxy::start(s.addr()).await;
+    let mut link = s.server_invite();
+    link.port = proxy.port;
+    let mut b = TestClient::profile_only("Bo").await;
+    b.join(&link).await.unwrap();
+    let mut inv = a.invite(Some(g), false).await.unwrap().0;
+    inv.port = proxy.port;
+    b.join(&inv).await.unwrap();
+    settle(&mut [&mut a, &mut b]).await;
+    drain(&mut b).await;
+    assert!(matches!(
+        b.send_text(g, "one").await.unwrap(),
+        SendOutcome::Held { .. }
+    ));
+    s.handle.advance_clock(60);
+    b.advance_clock(60);
+    proxy.arm();
+    // The next text first tries the held one, whose post is the request
+    // that loses its answer.
+    let r = b.send_text(g, "two").await;
+    assert!(r.as_ref().is_err_and(post_outcome_unknown), "{r:?}");
+    let got = ends(&drain(&mut b).await, g);
+    assert_eq!(got, vec![HeldEnd::Unknown]);
+    assert_eq!(b.held(g), 0);
+    // It reached the room, though Bo never heard so, and Bo never sends it
+    // again.
+    for _ in 0..3 {
+        b.sync().await.unwrap();
+        a.sync().await.unwrap();
+    }
+    assert_eq!(texts(&a, g), vec!["Bo: one"]);
+}
+
+#[test]
+fn only_a_post_that_went_out_has_an_unknown_outcome() {
+    use socketchat_core::net::NetError;
+    assert!(post_outcome_unknown(&CoreError::Net(NetError::Timeout)));
+    assert!(post_outcome_unknown(&CoreError::Net(
+        NetError::Disconnected
+    )));
+    assert!(!post_outcome_unknown(&CoreError::Unreachable {
+        server: "s".into(),
+        why: "w".into()
+    }));
+    assert!(!post_outcome_unknown(&CoreError::Net(NetError::Refused(
+        "no".into()
+    ))));
 }
 
 /// A message typed while others wait goes behind them, never ahead.

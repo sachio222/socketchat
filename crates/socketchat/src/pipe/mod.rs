@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
-use socketchat_core::client::{Client, Event, SendOutcome};
+use socketchat_core::client::{
+    connection_lost, post_outcome_unknown, Client, Event, HeldEnd, SendOutcome,
+};
 use socketchat_core::sanitize::{clean_name, clean_text};
 use socketchat_proto::msg::{GroupId, Key};
 
@@ -168,6 +170,12 @@ impl Roster {
         rest
     }
 
+    /// Notes that a command found the server out of reach before any sync
+    /// did, and gives the `disconnected` to print, once per outage.
+    fn went_offline(&mut self) -> Option<Out> {
+        (!std::mem::replace(&mut self.offline, true)).then_some(Out::Disconnected)
+    }
+
     /// `joined` and `left` events for what changed since the last call. A
     /// room seen for the first time is taken as it is, with nothing
     /// reported, and a room that is gone is dropped quietly.
@@ -263,8 +271,9 @@ fn announce(c: &mut Client, roster: &mut Roster, synced: bool) -> Result<(), Fai
 
 /// What a sync found that a waiting send cares about.
 struct Pumped {
-    /// A text held for the room was dropped, because its members changed.
-    not_sent: bool,
+    /// How the texts held for the watched room ended in this sync, oldest
+    /// first.
+    ends: Vec<HeldEnd>,
     /// The connection to a server was lost during the sync.
     disconnected: bool,
 }
@@ -285,11 +294,13 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
         }
     };
     let dropped = c.take_events();
-    let not_sent = watch.is_some_and(|g| {
-        dropped
-            .iter()
-            .any(|e| matches!(e, Event::NotSent { group, .. } if *group == g))
-    });
+    let ends = dropped
+        .iter()
+        .filter_map(|e| match e {
+            Event::HeldEnded { group, end } if Some(*group) == watch => Some(end.clone()),
+            _ => None,
+        })
+        .collect();
     let disconnected = dropped.iter().any(|e| matches!(e, Event::Disconnected));
     for out in roster.link(outs(c, dropped), synced) {
         emit(&out)?;
@@ -297,10 +308,7 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
     for out in roster.update(c) {
         emit(&out)?;
     }
-    Ok(Pumped {
-        not_sent,
-        disconnected,
-    })
+    Ok(Pumped { ends, disconnected })
 }
 
 /// An `error` event for a command, from the sentence the CLI would print.
@@ -308,8 +316,29 @@ fn failed(id: Option<String>, op: &str, code: ErrorCode, text: &str) -> Out {
     Out::error(id, Some(op), code, clean_text(text))
 }
 
+/// The answer for a text that is known not to have gone out.
+fn not_sent(id: Option<String>, why: &str) -> Out {
+    failed(
+        id,
+        "send",
+        ErrorCode::Failed,
+        &format!("Not sent, because {why}. Send it again if you still want to."),
+    )
+}
+
+/// The answer for a text whose post may have reached the room.
+fn outcome_unknown(id: Option<String>) -> Out {
+    failed(
+        id,
+        "send",
+        ErrorCode::OutcomeUnknown,
+        "The connection dropped while the message was going, so it may or may not have been sent. It will not be tried again. Check the room (socketchat log) before you send it again.",
+    )
+}
+
 /// Sends a text. A room that limits fast posting holds it; this waits, as
-/// `socketchat send` does, until it has gone or is known not to.
+/// `socketchat send` does, until the text's own outcome is known, and
+/// answers with that outcome and no other.
 async fn send(
     c: &mut Client,
     roster: &mut Roster,
@@ -332,33 +361,52 @@ async fn send(
     match c.send_text(gid, text).await {
         Ok(SendOutcome::Sent) => {}
         Ok(SendOutcome::Held { .. }) => {
+            let mut end = None;
             while c.held(gid) > 0 {
                 c.wait(IDLE_PIPE).await;
                 let seen = pump(c, roster, Some(gid)).await?;
-                if seen.not_sent {
-                    c.drop_held(gid);
-                    return Ok(failed(
-                        id,
-                        "send",
-                        ErrorCode::Failed,
-                        "Not sent, because the people in this room changed while it waited. Send it again if you still want to.",
-                    ));
+                if let Some(last) = seen.ends.last() {
+                    end = Some(last.clone());
                 }
-                // A lost connection leaves no connection to ask, so
-                // `connected` stays true; the lost event is the sign.
-                if seen.disconnected || !c.connected() {
-                    // `failed` must mean it was not sent, also later.
+                // Losing a connection says nothing about this text unless
+                // it is still waiting: one that went, or was refused, has
+                // its own end above. A text still waiting was not tried.
+                if c.held(gid) > 0 && (seen.disconnected || !c.connected()) {
                     c.drop_held(gid);
-                    return Ok(failed(
-                        id,
-                        "send",
-                        ErrorCode::Failed,
-                        "The connection to the server dropped before the message went. It was not sent.",
+                    end = Some(HeldEnd::NotSent(
+                        "the connection to the server dropped before the message went".into(),
                     ));
                 }
             }
+            return Ok(match end {
+                Some(HeldEnd::Posted { seq }) => Out::Sent {
+                    id,
+                    group: group_name(c, gid),
+                    seq,
+                },
+                Some(HeldEnd::Refused(why)) => failed(
+                    id,
+                    "send",
+                    ErrorCode::NotAllowed,
+                    &format!("Not sent: {why}"),
+                ),
+                Some(HeldEnd::NotSent(why)) => not_sent(id, &why),
+                Some(HeldEnd::Unknown) | None => outcome_unknown(id),
+            });
         }
-        Err(e) => return Ok(failed(id, "send", ErrorCode::Failed, &Fail::from(e).1)),
+        Err(e) => {
+            // A command that finds the connection gone says so, as the next
+            // sync would, so the loop does not wait a minute for a push.
+            if connection_lost(&e) {
+                if let Some(out) = roster.went_offline() {
+                    emit(&out)?;
+                }
+            }
+            if post_outcome_unknown(&e) {
+                return Ok(outcome_unknown(id));
+            }
+            return Ok(failed(id, "send", ErrorCode::Failed, &Fail::from(e).1));
+        }
     }
     Ok(Out::Sent {
         id,

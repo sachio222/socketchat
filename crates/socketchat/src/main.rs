@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use socketchat_core::client::{
-    server_text, Client, Event, JoinStatus, SendOutcome, ServerView, UpdateCheck, Verification,
+    server_text, Client, Event, HeldEnd, JoinStatus, SendOutcome, ServerView, UpdateCheck,
+    Verification,
 };
 use socketchat_core::invite::hours_text;
 use socketchat_core::keys::fingerprint_text;
@@ -672,33 +673,53 @@ async fn profile_command(c: &mut Client, cmd: Cmd) -> Result<(), Fail> {
                     format!("{wait_secs} seconds")
                 };
                 eprintln!("This room limits fast posting; sending in {when}.");
+                // The text's own outcome decides what is said, never another
+                // server's trouble.
+                let mut end = None;
                 while c.held(gid) > 0 {
                     c.wait(std::time::Duration::from_secs(60)).await;
-                    c.sync().await?;
+                    let synced = c.sync().await;
                     let events = c.take_events();
                     for e in &events {
-                        if let Event::Warning(w) = e {
-                            eprintln!("{}", clean_text(w));
+                        match e {
+                            Event::Warning(w) => eprintln!("{}", clean_text(w)),
+                            Event::HeldEnded { group, end: e } if *group == gid => {
+                                end = Some(e.clone());
+                            }
+                            _ => {}
                         }
                     }
-                    let not_sent = events
-                        .iter()
-                        .any(|e| matches!(e, Event::NotSent { group, .. } if *group == gid));
-                    if not_sent {
-                        c.drop_held(gid);
-                        return Err(Fail(
-                            1,
-                            "Not sent, because the people in this room changed while it waited. Send it again if you still want to.".into(),
-                        ));
+                    if end.is_none() {
+                        synced?;
+                        let lost = events.iter().any(|e| matches!(e, Event::Disconnected));
+                        if c.held(gid) > 0 && (lost || !c.connected()) {
+                            // Nothing was tried for it: dropped, so "not
+                            // sent" stays true if the server comes back.
+                            c.drop_held(gid);
+                            report_warnings(c);
+                            return Err(Fail(
+                                1,
+                                "The connection to the server dropped before the message went. It was not sent.".into(),
+                            ));
+                        }
                     }
-                    if !c.connected() {
-                        // "Not sent" must stay true if the server comes back.
-                        c.drop_held(gid);
-                        report_warnings(c);
+                }
+                match end {
+                    Some(HeldEnd::Posted { .. }) | None => {}
+                    Some(HeldEnd::Refused(why)) => {
+                        return Err(Fail(1, format!("Not sent: {why}")))
+                    }
+                    Some(HeldEnd::NotSent(why)) => {
                         return Err(Fail(
                             1,
-                            "The connection to the server dropped before the message went. It was not sent.".into(),
-                        ));
+                            format!("Not sent, because {why}. Send it again if you still want to."),
+                        ))
+                    }
+                    Some(HeldEnd::Unknown) => {
+                        return Err(Fail(
+                            1,
+                            "The connection dropped while the message was going, so it may or may not have been sent. It will not be tried again. Check with socketchat log before you send it again.".into(),
+                        ))
                     }
                 }
             }

@@ -387,7 +387,7 @@ fn pipe_reports_each_outage_once_and_delivers_at_once_after_recovery() {
     let back = Instant::now();
     let m = p.wait_for("message", Duration::from_secs(3));
     println!(
-        "message arrived {:?} after the server came back",
+        "message arrived {:?} after Bo's send returned",
         back.elapsed()
     );
     assert_eq!(m["text"], "after the outage", "{m}");
@@ -442,4 +442,42 @@ fn pipe_never_posts_a_text_it_answered_failed() {
     let log = out(&o);
     assert!(log.contains("bo: control"), "{log}");
     assert!(!log.contains(&format!("m{held}")), "{log}");
+}
+
+#[test]
+fn pipe_reports_a_lost_server_when_a_command_finds_it_first() {
+    let (mut s, _home, ada, bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    stop_server(&mut s);
+    // At once, before anything else could have noticed.
+    p.send(r#"{"op":"send","id":"x","group":"demo","text":"into the void"}"#);
+    let end = Instant::now() + Duration::from_secs(2);
+    let (mut saw_disconnect, mut saw_answer) = (false, false);
+    while !(saw_disconnect && saw_answer) {
+        let left = end.saturating_duration_since(Instant::now());
+        let e = p.next_event(left);
+        match e["ev"].as_str().unwrap() {
+            "disconnected" => saw_disconnect = true,
+            "error" if e["id"] == "x" => {
+                assert!(
+                    e["code"] == "failed" || e["code"] == "outcome-unknown",
+                    "{e}"
+                );
+                saw_answer = true;
+            }
+            _ => {}
+        }
+    }
+    restart_server(&mut s);
+    p.wait_for("reconnected", SECS);
+    let o = run(&bo, &["send", "--group", "Demo", "back again"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let back = Instant::now();
+    let m = p.wait_for("message", Duration::from_secs(3));
+    println!(
+        "message arrived {:?} after Bo's send returned",
+        back.elapsed()
+    );
+    assert_eq!(m["text"], "back again", "{m}");
 }
