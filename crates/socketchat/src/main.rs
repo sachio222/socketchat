@@ -25,6 +25,10 @@ use socketchat_tui::app::{
     update_status, AppStatus,
 };
 
+// The pipe loop that uses these types arrives in a later change.
+#[allow(dead_code)]
+mod pipe;
+
 #[derive(Parser)]
 #[command(
     name = "socketchat",

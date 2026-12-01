@@ -1,0 +1,325 @@
+//! The lines `socketchat pipe` reads and writes: one JSON object per line.
+//! Commands come in on stdin, events go out on stdout.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// A command read from stdin. Each may carry an `id`, which the answer echoes.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    /// Send a text message to a room.
+    Send {
+        id: Option<String>,
+        group: String,
+        text: String,
+    },
+    /// Send a file to a room.
+    SendFile {
+        id: Option<String>,
+        group: String,
+        path: PathBuf,
+    },
+    /// Save a file a room member sent, as a copy in `dir`.
+    Save {
+        id: Option<String>,
+        group: String,
+        /// The file id from the `file` event, as lowercase hex.
+        file: String,
+        dir: PathBuf,
+    },
+    /// Make an invite link for a room.
+    Invite { id: Option<String>, group: String },
+    /// Report a room's members and encryption.
+    Status { id: Option<String>, group: String },
+    /// Remove a member from a room.
+    Remove {
+        id: Option<String>,
+        group: String,
+        member: String,
+    },
+    /// End the process with exit code 0.
+    Quit,
+}
+
+/// The `op` names `parse` accepts.
+const OPS: [&str; 7] = [
+    "send",
+    "send_file",
+    "save",
+    "invite",
+    "status",
+    "remove",
+    "quit",
+];
+
+/// Why a command failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorCode {
+    /// The line was not a JSON object.
+    BadJson,
+    /// The `op` is not one this program knows.
+    UnknownOp,
+    /// A field the `op` needs was left out.
+    MissingField,
+    /// No room has that name.
+    NoSuchGroup,
+    /// No member of the room has that name.
+    NoSuchMember,
+    /// No file has that id.
+    NoSuchFile,
+    /// The file is over the size limit.
+    FileTooLarge,
+    /// The room does not let you do that.
+    NotAllowed,
+    /// Anything else.
+    Failed,
+}
+
+/// One member in a `status` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemberStatus {
+    pub name: String,
+    pub verified: bool,
+    pub admin: bool,
+    pub you: bool,
+}
+
+/// An event written to stdout. Events that answer a command echo its `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "ev", rename_all = "snake_case")]
+pub enum Out {
+    /// First line, once the profile is open.
+    Ready { name: String, version: String },
+    /// A text message went out.
+    Sent {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        group: String,
+        seq: u64,
+    },
+    /// A file went out.
+    SentFile {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        group: String,
+        file: String,
+        name: String,
+        size: u64,
+    },
+    /// A file was saved.
+    Saved {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        group: String,
+        file: String,
+        path: PathBuf,
+    },
+    /// An invite link was made.
+    Invite {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        group: String,
+        link: String,
+    },
+    /// A room's members and encryption.
+    Status {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        group: String,
+        suite: String,
+        post_quantum: bool,
+        members: Vec<MemberStatus>,
+    },
+    /// A member was removed.
+    Removed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        group: String,
+        member: String,
+    },
+    /// Someone else's message or a room notice.
+    Message {
+        group: String,
+        from: String,
+        text: String,
+        at: i64,
+        seq: u64,
+        notice: bool,
+    },
+    /// Someone offered a file.
+    File {
+        group: String,
+        from: String,
+        file: String,
+        name: String,
+        size: u64,
+        mime: String,
+    },
+    /// A member appeared in a room.
+    Joined {
+        group: String,
+        name: String,
+        verified: bool,
+    },
+    /// A member left a room.
+    Left { group: String, name: String },
+    /// Something the person should know about.
+    Warning { text: String },
+    /// The server connection dropped.
+    Disconnected,
+    /// The server connection is back.
+    Reconnected,
+    /// A room this profile was in is gone.
+    Closed { group: String },
+    /// A command or the connection failed.
+    Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        op: Option<String>,
+        code: ErrorCode,
+        text: String,
+    },
+}
+
+impl Out {
+    /// An `error` event, echoing the command's `id` and `op` when it had them.
+    pub fn error(
+        id: Option<String>,
+        op: Option<&str>,
+        code: ErrorCode,
+        text: impl Into<String>,
+    ) -> Out {
+        Out::Error {
+            id,
+            op: op.map(str::to_owned),
+            code,
+            text: text.into(),
+        }
+    }
+}
+
+/// Read one command line. A line that cannot be a command gives the `error`
+/// event to print in its place.
+// The error is the event to print, so the caller prints it as it is.
+#[allow(clippy::result_large_err)]
+pub fn parse(line: &str) -> Result<Command, Out> {
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+        Out::error(
+            None,
+            None,
+            ErrorCode::BadJson,
+            format!("That line is not valid JSON: {e}."),
+        )
+    })?;
+    let Some(object) = value.as_object() else {
+        return Err(Out::error(
+            None,
+            None,
+            ErrorCode::BadJson,
+            "Each line must be a JSON object.",
+        ));
+    };
+    let id = object.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+    let Some(op_value) = object.get("op") else {
+        return Err(Out::error(
+            id,
+            None,
+            ErrorCode::MissingField,
+            "The command has no \"op\".",
+        ));
+    };
+    let op = op_value.as_str().unwrap_or("").to_owned();
+    if !OPS.contains(&op.as_str()) {
+        return Err(Out::error(
+            id,
+            None,
+            ErrorCode::UnknownOp,
+            "That op is not one of send, send_file, save, invite, status, remove or quit.",
+        ));
+    }
+    serde_json::from_value(value).map_err(|e| {
+        Out::error(
+            id,
+            Some(&op),
+            ErrorCode::MissingField,
+            format!("The {op} command is missing a field or has one of the wrong kind: {e}."),
+        )
+    })
+}
+
+/// An event as one line of compact JSON, with its `\n`.
+pub fn line(out: &Out) -> String {
+    let mut text = serde_json::to_string(out).expect("events are plain data and always serialise");
+    text.push('\n');
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `code` of an error event, as it appears on the wire.
+    fn code(result: Result<Command, Out>) -> String {
+        let out = result.expect_err("expected an error event");
+        let value: serde_json::Value = serde_json::from_str(&line(&out)).unwrap();
+        assert_eq!(value["ev"], "error");
+        value["code"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn parses_send_with_id() {
+        let c = parse(r#"{"op":"send","id":"7","group":"Ada and Bo","text":"hi"}"#).unwrap();
+        assert_eq!(
+            c,
+            Command::Send {
+                id: Some("7".into()),
+                group: "Ada and Bo".into(),
+                text: "hi".into()
+            }
+        );
+    }
+
+    #[test]
+    fn bad_json_and_unknown_op_and_missing_field_are_error_events() {
+        assert_eq!(code(parse("not json")), "bad-json");
+        assert_eq!(code(parse(r#"{"op":"dance"}"#)), "unknown-op");
+        assert_eq!(code(parse(r#"{"op":"send","group":"x"}"#)), "missing-field");
+    }
+
+    #[test]
+    fn events_serialise_exactly() {
+        assert_eq!(
+            line(&Out::Ready {
+                name: "Ada".into(),
+                version: "0.7.0".into()
+            }),
+            "{\"ev\":\"ready\",\"name\":\"Ada\",\"version\":\"0.7.0\"}\n"
+        );
+        assert_eq!(
+            line(&Out::Sent {
+                id: None,
+                group: "g".into(),
+                seq: 4
+            }),
+            "{\"ev\":\"sent\",\"group\":\"g\",\"seq\":4}\n"
+        );
+    }
+
+    #[test]
+    fn error_event_echoes_id_and_op() {
+        let e = Out::error(
+            Some("9".into()),
+            Some("save"),
+            ErrorCode::NoSuchFile,
+            "No file with that id.",
+        );
+        assert_eq!(
+            line(&e),
+            "{\"ev\":\"error\",\"id\":\"9\",\"op\":\"save\",\"code\":\"no-such-file\",\"text\":\"No file with that id.\"}\n"
+        );
+    }
+}

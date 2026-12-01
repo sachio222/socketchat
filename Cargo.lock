@@ -3721,6 +3721,8 @@ dependencies = [
  "rand_core 0.6.4",
  "rpassword",
  "rusqlite",
+ "serde",
+ "serde_json",
  "socketchat-core",
  "socketchat-proto",
  "socketchat-server",
