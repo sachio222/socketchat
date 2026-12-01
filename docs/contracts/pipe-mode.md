@@ -76,12 +76,16 @@ Source of truth: the server's room log for messages and membership; the profile 
 | 1-2 | malformed or oversized line | discarded, error answered | `error` `bad-json` |
 | 3 | unknown room or member | error answered | `no-such-group` / `no-such-member` |
 | 3 | file over the server's limit | error answered, loop continues | `file-too-large` |
-| 4 | server unreachable | the loop keeps serving stdin and looks again every second; `disconnected` prints once per outage; a held send answers `error` `failed` with the "connection dropped" sentence | `disconnected` once, then `error` `failed` for the held send |
-| 4 | held send answered `failed`, server returns | `Client::drop_held` forgets the room's held texts when the send is answered `failed` (also in `socketchat send`), so `failed` means not sent | nothing posts after `failed` |
-| 4 | connection drops and returns | `disconnected` once; the first sync that finds no connection lost prints `reconnected`; each later outage is reported again | `disconnected`, `reconnected`, `disconnected` |
-| 4 | a send reached the server but the connection died before the answer | the client keeps the text for retry; the pipe cannot tell whether it posted | open item (no idempotency key) |
+| 4 | server unreachable | the loop keeps serving stdin and looks again every second; `disconnected` prints once per outage; a command that finds the connection gone prints it too, at once | `disconnected` once |
+| 4 | connection drops and returns | the first sync that finds no connection lost prints `reconnected`; each later outage is reported again | `disconnected`, `reconnected`, `disconnected` |
+| 4 | held send, outcome 1: it posted | core reports `HeldEnded::Posted{seq}` for that text | `sent` with the posted `seq` |
+| 4 | held send, outcome 2: the server refused it, or the room ended | core reports `Refused`; nothing was sent | `error` `not-allowed`, "Not sent: ..." |
+| 4 | held send, outcome 3: dropped before any post was tried (the room's members changed; or the connection was lost while it still waited, then `drop_held`) | core reports `NotSent`, or the pipe drops it; nothing was sent and it does not post later | `error` `failed`, "Not sent, because ..." |
+| 4 | held send, outcome 4: a post went out and its answer never came | core reports `Unknown`, drops the text and never retries it; it may be in the room | `error` `outcome-unknown`: may or may not have been sent, check the room (`socketchat log`) before sending again |
+| 4 | another server fails while this room's text goes | the answer comes from the text's own `HeldEnded`, not from another server's `disconnected` | `sent` or the text's own error |
+| 4 | an unheld send fails with the request sent and no answer (timeout, dropped) | the post may have landed | `error` `outcome-unknown` |
 | 6 | stdout closed by the reader | write fails; the process ends | — |
-| any | send outcome unknown (process killed mid-send) | no retry by the pipe; **no idempotency key exists**, so a program that resends may post twice | open item |
+| any | send outcome unknown (process killed mid-send, or `outcome-unknown`) | no retry by the pipe; **no idempotency key exists**, so a program that resends may post twice | open item |
 
 ### Observability
 
@@ -116,9 +120,15 @@ Synchronous for commands (one answered at a time, in order); asynchronous for ev
 | EOF and `quit` exit 0; a locked profile exits 1 with one error event | `pipe_exits_zero_on_eof_and_on_quit`, `pipe_exits_one_when_the_profile_is_open_elsewhere` | local server + binary | PROVEN |
 | stdin closing mid-send ends cleanly with one complete answer | `pipe_finishes_a_send_when_stdin_closes_then_exits_zero`, commit 22a1b1d, re-reviewed | local server + binary | PROVEN |
 | An unreachable server never makes the loop spin or ignore `quit` | `pipe_does_not_spin_when_a_held_text_waits_and_the_server_is_gone`, commit 22a1b1d, re-reviewed | local server + binary | PROVEN |
-| Each outage prints `disconnected` once, recovery prints `reconnected`, a message after recovery arrives in under 3 s, a second outage prints `disconnected` again | `pipe_reports_each_outage_once_and_delivers_at_once_after_recovery`, commit 4d8f4f6: 1.6 ms after the server came back | local server killed and restarted on the same data + binary | PROVEN |
-| A send answered `failed` never posts later | `pipe_never_posts_a_text_it_answered_failed` (fails without `drop_held`: Bo's text posted) and `a_dropped_held_text_is_never_sent` (socketchat-testkit), commit 4d8f4f6 | local server + binary | PROVEN |
-| A send whose answer was lost with the connection is not posted twice | no idempotency key; not tested | — | UNKNOWN |
+| Each outage prints `disconnected` once, recovery prints `reconnected`, a message after recovery arrives in under 3 s, a second outage prints `disconnected` again | `pipe_reports_each_outage_once_and_delivers_at_once_after_recovery`, commit 812c1d6 (first form 4d8f4f6): message 1.6 ms after Bo's send returned, once the server was back | local server killed and restarted on the same data + binary | PROVEN |
+| A command sent just after the server dies is answered, `disconnected` prints within 2 s, and after a restart `reconnected` and a message follow in under 3 s | `pipe_reports_a_lost_server_when_a_command_finds_it_first`, commit 812c1d6: 1.4 ms after Bo's send returned. The test cannot force the command to beat the loop's own notice, so it covers both orders | local server + binary | PROVEN for the test; the command-first order alone is UNKNOWN |
+| A held text that goes out is reported posted with its seq | `a_held_text_that_goes_is_reported_posted_with_its_seq`, socketchat-testkit, commit 812c1d6 | local server, core client | PROVEN |
+| A held text the server refuses is reported refused; one whose room changed is reported not sent; one still waiting while the server is gone is reported nothing and `drop_held` removes it | `a_held_text_the_server_refuses_is_reported_refused`, `a_held_text_for_a_room_that_changed_is_reported_not_sent`, `a_held_text_waits_unreported_while_the_server_is_gone`, commit 812c1d6 | local server, core client | PROVEN |
+| A post whose answer is lost is reported unknown, dropped, never retried, and is in the room | `a_held_text_whose_answer_is_lost_is_reported_unknown_and_not_retried` (reply cut by `CutProxy`), commit 812c1d6 | local server, core client | PROVEN |
+| Only a request that went out maps to `outcome-unknown` | `only_a_post_that_went_out_has_an_unknown_outcome`, commit 812c1d6 | code (unit) | PROVEN |
+| A held send answered `failed` never posts later | `pipe_never_posts_a_text_it_answered_failed` (fails without `drop_held`: Bo's text posted), `a_dropped_held_text_is_never_sent`, commit 812c1d6 | local server + binary | PROVEN |
+| The pipe's held-send answer for each of the four outcomes, through the binary | only the not-sent (`failed`) outcome has a binary test; the `sent`, `not-allowed` and `outcome-unknown` answers are checked in core, not through `pipe` | none | UNKNOWN |
+| With two servers, one down, a text that went out on the other is answered `sent` | by construction (the answer reads the text's own event); no two-server test | none | UNKNOWN |
 | Invites, joins verified, status and remove | Task 3 tests | — | UNKNOWN |
 | Files round-trip; oversized files refused; messages during an upload not held | Task 4 tests | — | UNKNOWN |
 | Each Linux release binary has a published SHA-256 | Task 5 script check on v0.6.2; first real release | — | UNKNOWN until v0.7.0 is tagged |

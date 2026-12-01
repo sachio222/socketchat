@@ -50,7 +50,7 @@ Unprompted events:
 | `{"ev":"closed","group":G}` | `Event::Closed` or `Event::Left` for a room this profile was in |
 | `{"ev":"error","id":ID?,"op":OP?,"code":CODE,"text":T}` | any failure |
 
-`ID` for files is the file id as lowercase hex. Error codes: `bad-json`, `unknown-op`, `missing-field`, `no-such-group`, `no-such-member`, `no-such-file`, `file-too-large`, `not-allowed`, `failed`. `text` is the human sentence the CLI would print for the same failure.
+`ID` for files is the file id as lowercase hex. Error codes: `bad-json`, `unknown-op`, `missing-field`, `no-such-group`, `no-such-member`, `no-such-file`, `file-too-large`, `not-allowed`, `outcome-unknown`, `failed`. `text` is the human sentence the CLI would print for the same failure.
 
 ## Review Focus
 
