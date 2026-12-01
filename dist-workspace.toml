@@ -50,6 +50,11 @@ github-attestations-phase = "host"
 # scripts/workflow-check.sh in ci.yml fails if one goes missing.
 allow-dirty = ["ci"]
 
+# GitHub retired macos-14 on 2026-11-02, which dist 0.32.0 picks for Apple
+# silicon by default; build on macos-15 instead.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+
 # Actions by full commit, so a moved tag runs nothing new. Bump them together
 # with the commits in .github/workflows/release.yml and ci.yml.
 [dist.github-action-commits]
