@@ -20,7 +20,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use socketchat_core::client::{
     file_save_line, invite_line, post_outcome_unknown, save_arg, server_text, Client, Event,
-    GroupSummary, SendOutcome, UpdateCheck, Verification,
+    GroupSummary, HeldEnd, SendOutcome, UpdateCheck, Verification,
 };
 use socketchat_core::close::{close_needed, CloseOutcome};
 use socketchat_core::keys::{fingerprint_text, Key};
@@ -45,6 +45,10 @@ use crate::app::{
     server_row, settings_lines, status_lines, update_about, update_status, Action, App, AppStatus,
     LeaveStep, Modal, HELD_LEAD, OLD_SERVER_SETTINGS,
 };
+
+/// The status line for a new text that stayed unsent because an earlier
+/// held text, sent first, may or may not have arrived.
+const NEW_NOT_SENT: &str = "Your new message was not sent, because the connection dropped while an earlier one was going. It is back in the message box.";
 
 /// Said when a held text was not sent because the room's members changed.
 const NOT_SENT: &str = "Not sent, because the people in this room changed while it waited. Send it again if you still want to.";
@@ -802,8 +806,14 @@ impl Screen {
     /// Handles the events an action queued at once, so its own status is
     /// the one that shows. Returns the warnings among them.
     fn take_events(&mut self) -> Vec<String> {
+        let events = self.client.take_events();
+        self.on_events(events)
+    }
+
+    /// Handles `events`, and returns the warnings among them.
+    fn on_events(&mut self, events: Vec<Event>) -> Vec<String> {
         let mut said = Vec::new();
-        for ev in self.client.take_events() {
+        for ev in events {
             match ev {
                 Event::Warning(w) => said.push(w),
                 ev => self.on_event(ev),
@@ -926,6 +936,9 @@ impl Screen {
 
     /// Sends `text` to room `g`, or gives it back to the message box.
     async fn send_text(&mut self, g: GroupId, text: String) -> Result<(), String> {
+        // Texts held in the room go first, and an error can be theirs
+        // (`Client::send_text`): with none held, it is this text's own.
+        let earlier = self.client.held(g) > 0;
         match self.client.send_text(g, &text).await {
             Ok(SendOutcome::Sent { .. }) => Ok(()),
             // Kept here and sent on its own once the room allows it.
@@ -936,7 +949,35 @@ impl Screen {
             // The post went out and its answer never came: it may be in
             // the room, so the words stay out of the box, where Enter would
             // send them twice.
-            Err(e) if post_outcome_unknown(&e) => Err(SEND_UNKNOWN.into()),
+            Err(e) if post_outcome_unknown(&e) && !earlier => Err(SEND_UNKNOWN.into()),
+            Err(e) if post_outcome_unknown(&e) => {
+                // A held text that ended unknown stops the sending before
+                // this text is tried, and says so as `HeldEnded`. Without
+                // one, the held texts went or ended otherwise and the lost
+                // post was this text's own.
+                let events = self.client.take_events();
+                let theirs = events.iter().any(|ev| {
+                    matches!(ev, Event::HeldEnded { group, end: HeldEnd::Unknown } if *group == g)
+                });
+                // A line the events put on the status line stays, first.
+                self.app.status = None;
+                let mut said = self.on_events(events);
+                if let Some(first) = self.app.status.take() {
+                    said.insert(0, first);
+                }
+                if theirs {
+                    // Its warning says it may or may not have arrived; this
+                    // text never went, so its words come back.
+                    if self.app.input.is_empty() {
+                        self.app.input = text;
+                    }
+                    said.push(NEW_NOT_SENT.into());
+                } else {
+                    said.push(SEND_UNKNOWN.into());
+                }
+                self.app.status = Some(said.join(" "));
+                Ok(())
+            }
             Err(e) => {
                 // Nothing was sent: give the words back to edit or retry.
                 if self.app.input.is_empty() {
@@ -2173,6 +2214,116 @@ mod tests {
             "{:?}",
             s.app.status
         );
+    }
+
+    /// Sending a text first sends the room's held texts that are due. When
+    /// one of those ends unknown, the new text never went: its words go
+    /// back in the box, and only the earlier text may or may not have
+    /// arrived.
+    #[tokio::test]
+    async fn a_held_text_lost_before_a_new_send_gives_the_new_words_back() {
+        let srv = socketchat_testkit::TestServer::start_with(|c| {
+            c.rate_burst_messages = 1;
+            c.rate_seconds_per_message = 1;
+        })
+        .await;
+        let proxy = socketchat_testkit::CutProxy::start(srv.addr()).await;
+        let mut link = srv.server_invite();
+        link.port = proxy.port;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client =
+            Client::create_profile(dir.path(), socketchat_testkit::passphrase(), "Ada")
+                .await
+                .unwrap();
+        client.join(&link).await.unwrap();
+        let g = client.create_group("Room").await.unwrap();
+        // An admin gets ten times a member's pace: a burst of ten.
+        let mut wait = None;
+        for n in 0..30 {
+            if let socketchat_core::client::SendOutcome::Held { wait_secs } =
+                client.send_text(g, &format!("m{n}")).await.unwrap()
+            {
+                wait = Some(wait_secs);
+                break;
+            }
+        }
+        let wait = wait.expect("the server never held a text");
+        let mut s = Screen::new(client);
+        s.act(Action::Select(g)).await;
+        // The held text falls due; nothing has synced to send it.
+        tokio::time::sleep(std::time::Duration::from_secs(wait + 1)).await;
+        assert_eq!(s.client.held(g), 1);
+        proxy.arm();
+        s.act(Action::Send(g, "hello there".into())).await;
+        assert_eq!(s.client.held(g), 0, "the earlier text is no longer held");
+        assert_eq!(s.app.input, "hello there");
+        let status = s.app.status.clone().unwrap_or_default();
+        assert_ne!(status, super::SEND_UNKNOWN);
+        assert!(status.contains(super::NEW_NOT_SENT), "{status}");
+        assert!(
+            status.contains("Could not tell whether your message"),
+            "the earlier text's own outcome: {status}"
+        );
+    }
+
+    /// A held text that ends without being posted lets the new text go
+    /// after it. When the new text's own answer is lost, it may be in the
+    /// room, so its words stay out of the box.
+    #[tokio::test]
+    async fn a_new_send_lost_after_a_held_text_ended_keeps_its_words_out() {
+        let srv = socketchat_testkit::TestServer::start_with(|c| {
+            c.rate_burst_messages = 1;
+            c.rate_seconds_per_message = 1;
+        })
+        .await;
+        let proxy = socketchat_testkit::CutProxy::start(srv.addr()).await;
+        let mut link = srv.server_invite();
+        link.port = proxy.port;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client =
+            Client::create_profile(dir.path(), socketchat_testkit::passphrase(), "Ada")
+                .await
+                .unwrap();
+        client.join(&link).await.unwrap();
+        let g = client.create_group("Room").await.unwrap();
+        let mut bo = socketchat_testkit::TestClient::new(&srv, "Bo").await;
+        let invite = client.invite(Some(g), false).await.unwrap().0;
+        bo.join(&invite).await.unwrap();
+        for _ in 0..4 {
+            client.sync().await.unwrap();
+            bo.sync().await.unwrap();
+        }
+        let bo_key = client
+            .members(g)
+            .into_iter()
+            .find(|m| !m.me)
+            .expect("Bo is in")
+            .key;
+        let mut wait = None;
+        for n in 0..30 {
+            if let socketchat_core::client::SendOutcome::Held { wait_secs } =
+                client.send_text(g, &format!("m{n}")).await.unwrap()
+            {
+                wait = Some(wait_secs);
+                break;
+            }
+        }
+        let wait = wait.expect("the server never held a text");
+        // The held text was typed for Bo too, so it will not go now.
+        client.remove_member(g, &bo_key).await.unwrap();
+        let mut s = Screen::new(client);
+        s.act(Action::Select(g)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(wait + 1)).await;
+        assert_eq!(s.client.held(g), 1);
+        proxy.arm();
+        s.act(Action::Send(g, "hello there".into())).await;
+        assert_eq!(s.client.held(g), 0);
+        // The held text's words come back, as for any held text that was
+        // not sent; the new text's do not.
+        assert!(s.app.input.starts_with('m'), "{:?}", s.app.input);
+        let status = s.app.status.clone().unwrap_or_default();
+        assert!(status.starts_with(super::NOT_SENT), "{status}");
+        assert!(status.ends_with(super::SEND_UNKNOWN), "{status}");
     }
 
     #[test]

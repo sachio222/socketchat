@@ -4565,7 +4565,10 @@ impl Client {
     /// its error comes back here before this text is tried. A caller that
     /// reads the error as this text's own outcome must first wait until
     /// [`Client::held`] is 0 for the room, as `socketchat send` and the
-    /// pipe do.
+    /// pipe do, or tell the two apart: an earlier text whose post ends
+    /// unknown is reported as [`Event::HeldEnded`] with
+    /// [`HeldEnd::Unknown`] for the room before its error comes back, as
+    /// the chat screen reads it.
     pub async fn send_text(&mut self, gid: GroupId, text: &str) -> Result<SendOutcome, CoreError> {
         let text = crate::sanitize::clean_text(text);
         if text.trim().is_empty() {
