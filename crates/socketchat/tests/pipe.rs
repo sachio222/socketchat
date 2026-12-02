@@ -618,6 +618,85 @@ fn pipe_sends_a_held_text_while_another_server_is_down() {
     assert!(out(&o).contains(&format!("bo: m{held}")), "{}", out(&o));
 }
 
+#[test]
+fn pipe_reconnects_another_server_while_a_send_is_held() {
+    // Demo is on server A, whose pace holds Bo's third text for thirty
+    // seconds. Bo also has a room, Side, on server B, with Cy in it.
+    let a = common::server_with_config(|c| {
+        c.lines()
+            .map(|l| match l.split('=').next().map(str::trim) {
+                Some("rate_burst_messages") => "rate_burst_messages = 2".to_string(),
+                Some("rate_seconds_per_message") => "rate_seconds_per_message = 30".to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let (_a, home, ada, bo) = demo_room_on(a);
+    let mut b = server();
+    let link = server_invite(&b);
+    let name = format!("127.0.0.1:{}", port_of(&link));
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&bo, &["new", "Side"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&bo, &["invite", "--group", "Side"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let invite = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let cy = home.path().join("cy");
+    let o = run(&cy, &["join", &invite]);
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(run(&bo, &["sync"]).status.success());
+    assert!(run(&cy, &["sync"]).status.success());
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    // The hold starts with its `held` event; B goes and comes back during
+    // it.
+    let held = send_until_held(&mut p);
+    stop_server(&mut b);
+    let mut order = Vec::new();
+    let mut restarted = false;
+    let mut cy_sent = false;
+    let end = Instant::now() + Duration::from_secs(60);
+    let answer = loop {
+        let e = p.next_event(end.saturating_duration_since(Instant::now()));
+        if e["id"] == held.as_str() {
+            break e;
+        }
+        match e["ev"].as_str() {
+            Some("disconnected") if e["server"] == name.as_str() && !restarted => {
+                order.push("disconnected");
+                restart_server(&mut b);
+                restarted = true;
+            }
+            Some("reconnected") if e["server"] == name.as_str() => {
+                order.push("reconnected");
+                let o = run(&cy, &["send", "--group", "Side", "while Demo waits"]);
+                assert!(o.status.success(), "{}", out(&o));
+                cy_sent = true;
+            }
+            Some("message") if e["group"] == "Side" => {
+                assert_eq!(e["from"], "cy", "{e}");
+                assert_eq!(e["text"], "while Demo waits", "{e}");
+                order.push("message");
+            }
+            _ => {}
+        }
+    };
+    assert!(cy_sent, "B never came back before the held send's answer");
+    assert_eq!(
+        order,
+        ["disconnected", "reconnected", "message"],
+        "before the held send's answer: {answer}"
+    );
+    assert_eq!(answer["ev"], "sent", "{answer}");
+    assert_eq!(answer["group"], "Demo", "{answer}");
+    p.send(r#"{"op":"quit"}"#);
+    p.exit(Duration::from_secs(5));
+    let o = run(&ada, &["log", "--group", "Demo"]);
+    assert!(out(&o).contains(&format!("bo: m{held}")), "{}", out(&o));
+}
+
 /// The port in a server invite link.
 fn port_of(link: &str) -> u16 {
     link.trim_start_matches("socketchat://127.0.0.1:")

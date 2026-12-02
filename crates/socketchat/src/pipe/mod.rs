@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use socketchat_core::client::{
-    connection_lost, post_outcome_unknown, suite_text, Client, Event, HeldEnd, SendOutcome,
+    connection_lost, post_outcome_unknown, suite_text, Client, Dialed, Event, HeldEnd, SendOutcome,
 };
 use socketchat_core::net::NetError;
 use socketchat_core::sanitize::{clean_name, clean_text};
@@ -95,6 +95,12 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
             ))?;
         }
     }
+    drain(c, roster, watch)
+}
+
+/// Prints what the client has kept, then who came and went, and gives how
+/// the texts held for `watch` ended among it.
+fn drain(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Result<Pumped, Fail> {
     let dropped = c.take_events();
     let ends = dropped
         .iter()
@@ -105,6 +111,22 @@ async fn pump(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Re
         .collect();
     print(c, roster, dropped)?;
     Ok(Pumped { ends })
+}
+
+/// Takes a try to reach a server that was down. A server that answered is
+/// synced at once: what came while it was down prints now, and so does
+/// `reconnected`. One that did not is tried again on the next turn.
+async fn reached(
+    c: &mut Client,
+    roster: &mut Roster,
+    tried: Dialed,
+    watch: Option<GroupId>,
+) -> Result<Pumped, Fail> {
+    if c.adopt(tried).await.is_ok() {
+        pump(c, roster, watch).await
+    } else {
+        drain(c, roster, watch)
+    }
 }
 
 /// Waits for a push, a held text falling due, or `max`. After a sync that
@@ -227,8 +249,15 @@ async fn send(
             })?;
             let mut end = None;
             while c.held(gid) > 0 {
-                rest(c, roster.rest_until, IDLE_PIPE).await;
-                let seen = pump(c, roster, Some(gid)).await?;
+                // The other servers keep their own tries meanwhile, as in
+                // the main loop: a server that drops during a hold of up to
+                // six hours comes back during it, and its rooms with it.
+                roster.links.retry(c);
+                let until = roster.rest_until;
+                let seen = tokio::select! {
+                    tried = roster.links.next() => reached(c, roster, tried, Some(gid)).await?,
+                    _ = rest(c, until, IDLE_PIPE) => pump(c, roster, Some(gid)).await?,
+                };
                 if let Some(last) = seen.ends.last() {
                     end = Some(last.clone());
                 }
@@ -603,13 +632,7 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
                 }
             }
             tried = roster.links.next() => {
-                // A server that answered is synced at once: what came while
-                // it was down prints now, and so does `reconnected`.
-                if c.adopt(tried).await.is_ok() {
-                    pump(&mut c, &mut roster, None).await?;
-                } else {
-                    announce(&mut c, &mut roster)?;
-                }
+                reached(&mut c, &mut roster, tried, None).await?;
             }
             _ = rest(&mut c, until, IDLE_PIPE) => {
                 pump(&mut c, &mut roster, None).await?;
