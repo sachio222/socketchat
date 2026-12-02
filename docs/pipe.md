@@ -88,7 +88,7 @@ Events that answer a command repeat its `id` when it had one. Later versions may
 | `closed` | `group` | A room this profile was in is gone: it closed, or this profile was removed. Its messages are then deleted from this computer, as every other `socketchat` command deletes them. |
 | `error` | `id`, `op`, `code`, `text` | A command or the connection failed. `id` and `op` are present when the command had them. |
 
-When `pipe` starts, it first prints every message and file that reached the profile and has not been read, room by room and oldest first, including any the chat screen or `socketchat sync` fetched. Only then does it read commands. A `message` or `file` event prints once: after it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While a server cannot be reached, `pipe` keeps reading commands, messages in rooms on your other servers keep arriving at once, and `pipe` tries that server again every second, also while a message is held. A server that does not answer at all can still make `pipe` wait up to 10 seconds, the time it gives a connection to start, in two places: when `pipe` starts, before it reads the first command, and when a command names a room on that server.
+When `pipe` starts, it first prints every message and file that reached the profile and has not been read, room by room and oldest first, including any the chat screen or `socketchat sync` fetched. Only then does it read commands. A `message` or `file` event prints once: after it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While a server cannot be reached, `pipe` keeps reading commands, messages in rooms on your other servers keep arriving at once, and `pipe` tries that server again every second, also while a message is held. A server that does not answer a new connection at all can still make `pipe` wait up to 10 seconds, the time it gives a connection to start, in two places: when `pipe` starts, before it reads the first command, and when a command names a room on that server. A server that takes the connection and then answers slowly or not at all holds up every room. `pipe` syncs your servers one after another, waits up to 30 seconds for each answer, and does not check whether an open connection has gone quiet. While it waits, no event prints and no command is answered, for any room. A server that goes quiet costs about 30 seconds on the request that finds it quiet, and again after each reconnect if it goes quiet again. A server that answers every request just under 30 seconds can keep `pipe` waiting for as long as it keeps doing so. So can a server that sends its handshake, the first messages of a connection, slowly: `pipe` gives each read 10 seconds but sets no limit on the whole handshake, so that server holds up the start, and any command that names one of its rooms.
 
 ## Errors
 
@@ -109,20 +109,21 @@ An `error` event has a `code` for the program and a `text` sentence for a person
 
 ## What an attacker can cause
 
-Encryption keeps messages private, but a program can still be misled when a server or network fails. Anyone who controls a server in your profile, or the network between you and it, can cause those failures on purpose. The pipe answers each one so that a program does not act on a wrong belief.
+Encryption keeps messages private, but a program can still be misled when a server or network fails. Anyone who controls a server in your profile, or the network between you and it, can cause those failures on purpose. Here is what `pipe` does in each case.
 
-| Someone causes | What the pipe does |
+| Someone causes | What `pipe` does |
 |---|---|
 | The connection drops after a message went out | Answers `outcome-unknown` and never sends that message again, so a cut connection cannot make it post twice. |
 | A server answers every request with an error | Tries that server once a second, and keeps serving rooms on other servers. |
-| A server drops packets instead of refusing | Only rooms on that server wait. At start, and for a command aimed at one of its rooms, the pipe can wait up to 10 seconds for that server's connect timeout. |
-| A room is renamed | Prints `renamed` with the old and new name, so a program never keeps posting under a name that now means something else. |
+| A server, or the network to it, drops packets before a connection opens | Rooms on your other servers keep printing. At start, and for a command aimed at one of its rooms, `pipe` waits up to 10 seconds for the connection attempt to time out. |
+| A server takes the connection, then answers slowly or not at all | Every room and every command waits, because `pipe` syncs servers one after another and waits up to 30 seconds for each answer. A server that goes quiet costs about 30 seconds each time it does, after a reconnect too. One that answers each request just under 30 seconds holds `pipe` up for as long as it keeps doing so, at start too. One that sends its handshake slowly does the same at start and for a command aimed at one of its rooms. |
+| A room is renamed | Prints `renamed` with the old and new name, and every later event uses the new name. Whether a program stops using the old name in its commands is up to the program. |
 | Two of your rooms share a name | Refuses commands that use that name with `no-such-group`, instead of choosing one. |
-| A very long line or invalid input | Answers `bad-json`, drops the line, and keeps running. A line over 2 MiB is discarded as it is read. |
+| A very long line or invalid input | Answers `bad-json` for a line that is not a JSON object, is too long or is not valid UTF-8, `unknown-op` for an `op` it does not know, and `missing-field` for a missing field or one of the wrong kind. It drops the line and keeps running. A line over 2 MiB is discarded as it is read. |
 | A file name such as `../../.ssh/authorized_keys` | Saves the file inside the folder you named, under its last name part only. |
-| Messages sent while the pipe was not running | Prints them at start, before reading any command, and only then marks them read. |
+| Messages sent while `pipe` was not running | Prints them at start, before reading any command, and only then marks them read. |
 
-One gap is open. Someone who can cut connections can still turn a send into `outcome-unknown`. The pipe cannot yet look up whether that message reached the room, so a program has to wait for a person or another member to check.
+Two gaps are open. Someone who can cut connections can turn a send into `outcome-unknown`, and `pipe` has no way to look up whether that message reached the room, so a program has to wait for a person or another member to check. A server that takes the connection and then answers slowly or not at all holds up every room and every command, as the table says.
 
 ## If the other participant is an AI
 
