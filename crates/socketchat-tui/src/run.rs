@@ -50,6 +50,10 @@ use crate::app::{
 /// held text, sent first, may or may not have arrived.
 const NEW_NOT_SENT: &str = "Your new message was not sent, because the connection dropped while an earlier one was going. It is back in the message box.";
 
+/// The same, when words are already in the box: the new text goes on the
+/// line after them.
+const NEW_NOT_SENT_AFTER: &str = "Your new message was not sent, because the connection dropped while an earlier one was going. It is back in the message box, on the line after the words already there.";
+
 /// Said when a held text was not sent because the room's members changed.
 const NOT_SENT: &str = "Not sent, because the people in this room changed while it waited. Send it again if you still want to.";
 use crate::commands::{Command, Setting};
@@ -967,11 +971,17 @@ impl Screen {
                 }
                 if theirs {
                     // Its warning says it may or may not have arrived; this
-                    // text never went, so its words come back.
+                    // text never went, so its words come back. An earlier
+                    // held text that was not sent may already be in the
+                    // box: these words go on the line after it.
                     if self.app.input.is_empty() {
                         self.app.input = text;
+                        said.push(NEW_NOT_SENT.into());
+                    } else {
+                        self.app.input.push('\n');
+                        self.app.input.push_str(&text);
+                        said.push(NEW_NOT_SENT_AFTER.into());
                     }
-                    said.push(NEW_NOT_SENT.into());
                 } else {
                     said.push(SEND_UNKNOWN.into());
                 }
@@ -2324,6 +2334,75 @@ mod tests {
         let status = s.app.status.clone().unwrap_or_default();
         assert!(status.starts_with(super::NOT_SENT), "{status}");
         assert!(status.ends_with(super::SEND_UNKNOWN), "{status}");
+    }
+
+    /// Two held texts go before a new one: the first is not sent because
+    /// the room changed, and its words come back to the box; the second
+    /// ends unknown, so the new text never went. The new words are kept
+    /// too, on a line after the first text's, and the status line says
+    /// where they are.
+    #[tokio::test]
+    async fn a_new_text_stopped_behind_two_held_texts_keeps_both_words() {
+        let srv = socketchat_testkit::TestServer::start_with(|c| {
+            c.rate_burst_messages = 1;
+            c.rate_seconds_per_message = 1;
+        })
+        .await;
+        let proxy = socketchat_testkit::CutProxy::start(srv.addr()).await;
+        let mut link = srv.server_invite();
+        link.port = proxy.port;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client =
+            Client::create_profile(dir.path(), socketchat_testkit::passphrase(), "Ada")
+                .await
+                .unwrap();
+        client.join(&link).await.unwrap();
+        let g = client.create_group("Room").await.unwrap();
+        let mut bo = socketchat_testkit::TestClient::new(&srv, "Bo").await;
+        let invite = client.invite(Some(g), false).await.unwrap().0;
+        bo.join(&invite).await.unwrap();
+        for _ in 0..4 {
+            client.sync().await.unwrap();
+            bo.sync().await.unwrap();
+        }
+        let bo_key = client
+            .members(g)
+            .into_iter()
+            .find(|m| !m.me)
+            .expect("Bo is in")
+            .key;
+        let mut first = None;
+        for n in 0..30 {
+            if let socketchat_core::client::SendOutcome::Held { wait_secs } =
+                client.send_text(g, &format!("m{n}")).await.unwrap()
+            {
+                first = Some((format!("m{n}"), wait_secs));
+                break;
+            }
+        }
+        let (first, wait) = first.expect("the server never held a text");
+        // The first held text was typed for Bo too, so it will not go; the
+        // second, typed after Bo left, will.
+        client.remove_member(g, &bo_key).await.unwrap();
+        assert!(matches!(
+            client.send_text(g, "second").await.unwrap(),
+            socketchat_core::client::SendOutcome::Held { .. }
+        ));
+        let mut s = Screen::new(client);
+        s.act(Action::Select(g)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(wait + 1)).await;
+        assert_eq!(s.client.held(g), 2);
+        proxy.arm();
+        s.act(Action::Send(g, "hello there".into())).await;
+        assert_eq!(s.client.held(g), 0);
+        assert_eq!(s.app.input, format!("{first}\nhello there"));
+        let status = s.app.status.clone().unwrap_or_default();
+        assert!(status.starts_with(super::NOT_SENT), "{status}");
+        assert!(
+            status.contains("Could not tell whether your message \"second\""),
+            "the second held text's own outcome: {status}"
+        );
+        assert!(status.ends_with(super::NEW_NOT_SENT_AFTER), "{status}");
     }
 
     #[test]
