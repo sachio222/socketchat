@@ -796,23 +796,27 @@ fn pipe_invite_lets_a_new_member_in_verified() {
     let joined_at = Instant::now();
     // Ada's pipe lets Bo in by push. Bo's name and identity reach Ada only
     // from Bo's app, once it has seen Ada confirm the invite: the sync
-    // after his join that tells him he is in. On a busy machine Ada's
-    // pipe may not have let him in yet when his first sync runs.
-    let mut said = String::new();
-    for _ in 0..20 {
-        said = out(&run(&bo, &["sync"]));
+    // that tells him he is in. `join` syncs a few times itself, so when
+    // Ada's pipe is quick, the join says so and later syncs say nothing.
+    // On a busy machine Ada's pipe may not have let him in yet, and a
+    // later sync says so.
+    let mut said = out(&o);
+    for n in 0..20 {
         if said.contains("You joined Demo") {
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        said = out(&run(&bo, &["sync"]));
     }
-    assert!(said.contains("You joined Demo"), "{said}");
+    assert!(said.contains("You joined Demo"), "{said:?}");
     let synced_at = Instant::now();
     // The first `joined` names him and carries the verified mark: none
     // prints for a member whose profile has not arrived.
     let j = p.wait_for("joined", Duration::from_secs(5));
     println!(
-        "joined printed {:?} after Bo's join returned, {:?} after his sync returned",
+        "joined printed {:?} after Bo's join returned, {:?} after he was told he is in",
         joined_at.elapsed(),
         synced_at.elapsed()
     );
