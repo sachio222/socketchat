@@ -28,7 +28,7 @@ use crate::{group_by_name, group_name, Fail};
 use events::{announce, hex, print};
 use input::{split_lines, Input, MAX_LINE};
 use links::Links;
-use protocol::{parse, Command, ErrorCode, MemberStatus, Out};
+use protocol::{parse, Command, ErrorCode, Id, MemberStatus, Out};
 use roster::Roster;
 
 /// How long the loop waits for the server before it syncs anyway. A push
@@ -120,7 +120,7 @@ async fn rest(c: &mut Client, until: Option<tokio::time::Instant>, max: Duration
 }
 
 /// An `error` event for a command, from the sentence the CLI would print.
-fn failed(id: Option<String>, op: &str, code: ErrorCode, text: &str) -> Out {
+fn failed(id: Option<Id>, op: &str, code: ErrorCode, text: &str) -> Out {
     Out::error(id, Some(op), code, clean_text(text))
 }
 
@@ -141,7 +141,7 @@ fn note_lost(c: &Client, roster: &mut Roster, e: &CoreError) -> Result<(), Fail>
 fn command_failed(
     c: &Client,
     roster: &mut Roster,
-    id: Option<String>,
+    id: Option<Id>,
     op: &str,
     e: CoreError,
     unknown: &str,
@@ -158,7 +158,7 @@ fn command_failed(
 }
 
 /// The answer for a text that is known not to have gone out.
-fn not_sent(id: Option<String>, why: &str) -> Out {
+fn not_sent(id: Option<Id>, why: &str) -> Out {
     failed(
         id,
         "send",
@@ -173,17 +173,22 @@ fn not_sent(id: Option<String>, why: &str) -> Out {
 const SEND_UNKNOWN: &str = "The connection dropped while the message was going, so the pipe cannot tell whether it was sent, and it will not try again. No later event shows it, because the pipe does not print your own messages. To check, look at the room in the chat screen or with socketchat log once the pipe has exited, or ask someone in the room.";
 
 /// The answer for a text whose post may have reached the room.
-fn outcome_unknown(id: Option<String>) -> Out {
+fn outcome_unknown(id: Option<Id>) -> Out {
     failed(id, "send", ErrorCode::OutcomeUnknown, SEND_UNKNOWN)
 }
 
 /// Sends a text. A room that limits fast posting holds it; this waits, as
 /// `socketchat send` does, until the text's own outcome is known, and
 /// answers with that outcome and no other.
+///
+/// `Client::send_text` can return an earlier held text's error; here it
+/// cannot, because a held send is answered only once nothing is held in
+/// its room (`Client::held` is 0), and commands run one at a time. So an
+/// error from `send_text` is this text's own.
 async fn send(
     c: &mut Client,
     roster: &mut Roster,
-    id: Option<String>,
+    id: Option<Id>,
     group: &str,
     text: &str,
 ) -> Result<Out, Fail> {
@@ -261,7 +266,7 @@ async fn send(
 /// The room `group` names, or the `no-such-group` answer for `op`.
 // The error is the answer to print, so the caller prints it as it is.
 #[allow(clippy::result_large_err)]
-fn room(c: &Client, id: &Option<String>, op: &str, group: &str) -> Result<GroupId, Out> {
+fn room(c: &Client, id: &Option<Id>, op: &str, group: &str) -> Result<GroupId, Out> {
     group_by_name(c, group)
         .map_err(|Fail(_, msg)| failed(id.clone(), op, ErrorCode::NoSuchGroup, &msg))
 }
@@ -276,7 +281,7 @@ fn is_admin(c: &Client, gid: GroupId) -> bool {
 async fn invite(
     c: &mut Client,
     roster: &mut Roster,
-    id: Option<String>,
+    id: Option<Id>,
     group: &str,
 ) -> Result<Out, Fail> {
     let gid = match room(c, &id, "invite", group) {
@@ -311,7 +316,7 @@ const INVITE_UNKNOWN: &str = "The connection dropped while the invite was being 
 
 /// A room's members and encryption, as `socketchat status --group` reads
 /// them from this profile.
-fn status(c: &Client, id: Option<String>, group: &str) -> Out {
+fn status(c: &Client, id: Option<Id>, group: &str) -> Out {
     let gid = match room(c, &id, "status", group) {
         Ok(g) => g,
         Err(out) => return out,
@@ -340,7 +345,7 @@ fn status(c: &Client, id: Option<String>, group: &str) -> Out {
 async fn remove(
     c: &mut Client,
     roster: &mut Roster,
-    id: Option<String>,
+    id: Option<Id>,
     group: &str,
     member: &str,
 ) -> Result<Out, Fail> {
@@ -408,7 +413,7 @@ const SEND_FILE_UNKNOWN: &str = "The connection dropped while the file was going
 async fn send_file(
     c: &mut Client,
     roster: &mut Roster,
-    id: Option<String>,
+    id: Option<Id>,
     group: &str,
     path: &Path,
 ) -> Result<Out, Fail> {
@@ -448,7 +453,7 @@ async fn send_file(
 async fn save(
     c: &mut Client,
     roster: &mut Roster,
-    id: Option<String>,
+    id: Option<Id>,
     group: &str,
     file: &str,
     dir: &Path,

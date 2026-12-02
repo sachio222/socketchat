@@ -279,6 +279,20 @@ fn pipe_answers_back_to_back_commands_in_order() {
 }
 
 #[test]
+fn pipe_echoes_a_number_id_as_a_number() {
+    let (_s, _home, ada, _bo) = demo_room();
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"status","id":7,"group":"Demo"}"#);
+    let st = p.wait_for("status", SECS);
+    assert_eq!(st["id"], 7, "{st}");
+    p.send(r#"{"op":"send","id":8,"group":"nope","text":"x"}"#);
+    let e = p.wait_for("error", SECS);
+    assert_eq!(e["id"], 8, "{e}");
+    assert_eq!(e["code"], "no-such-group", "{e}");
+}
+
+#[test]
 fn pipe_unknown_group_is_an_error_event() {
     let (_s, _home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);

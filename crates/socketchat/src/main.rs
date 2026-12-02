@@ -347,7 +347,8 @@ fn group_name(c: &Client, g: GroupId) -> String {
         .find(|x| x.id == g)
         .map(|x| clean_name(&x.name))
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "a new chat".into())
+        // The same words core and the pipe use for a room with no name.
+        .unwrap_or_else(|| "a chat".into())
 }
 
 /// How far `log` and `sync` indent a message's second and later lines.
@@ -706,7 +707,7 @@ async fn profile_command(c: &mut Client, cmd: Cmd) -> Result<(), Fail> {
                     }
                 }
                 match end {
-                    Some(HeldEnd::Posted { .. }) | None => {}
+                    Some(HeldEnd::Posted { .. }) => {}
                     Some(HeldEnd::Refused(why)) => {
                         return Err(Fail(1, format!("Not sent: {why}")))
                     }
@@ -716,7 +717,9 @@ async fn profile_command(c: &mut Client, cmd: Cmd) -> Result<(), Fail> {
                             format!("Not sent, because {why}. Send it again if you still want to."),
                         ))
                     }
-                    Some(HeldEnd::Unknown) => {
+                    // No end reported for it is no proof it went: say so,
+                    // as the pipe does.
+                    Some(HeldEnd::Unknown) | None => {
                         return Err(Fail(
                             1,
                             "The connection dropped while the message was going, so it may or may not have been sent. It will not be tried again. Check with socketchat log before you send it again.".into(),

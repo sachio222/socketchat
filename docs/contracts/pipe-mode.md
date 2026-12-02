@@ -33,7 +33,7 @@ The command and event tables are the plan's **Protocol** section, which is autho
 |---|---|
 | Framing | one UTF-8 JSON object per line, `\n` ends it; blank lines are skipped without an event |
 | Line limit | 2 MiB; a longer line, invalid UTF-8 or non-JSON answers `bad-json` and the process continues |
-| Correlation | a command's `id` (string) is echoed on its answer and on its error |
+| Correlation | a command's `id`, a string or a number, is echoed as it came on its answer, its `held` and its error; an `id` of any other kind is not one, and the `missing-field` error for it carries none |
 | Ordering | commands are answered in the order received |
 | Unknown | unknown `op` answers `unknown-op`; a missing field answers `missing-field` |
 | Exit | stdin EOF or `quit` ends the process with 0 after the command in flight finishes |
@@ -90,14 +90,14 @@ Source of truth: the server's room log for messages and membership; the profile 
 | Hop | Failure | Handling | Program sees |
 |---|---|---|---|
 | 1-2 | malformed or oversized line | discarded, error answered | `error` `bad-json` |
-| 3 | unknown room or member | error answered | `no-such-group` / `no-such-member` |
+| 3 | unknown room or member, or a room name more than one room has | error answered | `no-such-group` / `no-such-member` |
 | 3 | `remove` names more than one member | nothing sent; the sentence asks for the name with the start of the key, as `bo#1a2b` (the `invite --group <room> <name>` rule, `Client::members_named`) | `error` `failed` |
 | 3 | `remove` by a member who is not an admin of the room | refused before anything is sent; the server would refuse the commit too ("removing someone needs an admin") | `error` `not-allowed` |
 | 3 | `invite` in a room that lets only admins invite, by a member who is not one | core refuses before anything is sent, in its own words | `error` `not-allowed` |
 | 4 | the server refuses an `invite` or `remove` (`NetError::Refused`) | nothing changed | `error` `not-allowed` |
 | 4 | the server refuses an unheld `send` (`NetError::Refused`), for example a room over its message quota | nothing was posted | `error` `not-allowed` with the server's reason |
 | 4 | `remove` whose commit the server took, but this app could not update its own member list or notes | core reports the removal done (`remove_member`, `post_commit`) and emits a warning | `removed`, then a `warning` |
-| 4 | `invite` or `remove` finds the connection gone | `disconnected` prints once (`Roster::went_offline`, as for `send`), and the loop looks again every second | `disconnected`, then the command's `error` |
+| 4 | a command (`send`, `invite`, `remove`, `send_file`, `save`) finds a connection gone | `disconnected` prints once for each server found not alive, before the answer (`note_lost`, `Links::update`), and that server is tried again apart from the loop every second | `disconnected`, then the command's `error` |
 | 4 | `invite` whose request went out and whose answer never came | the server may hold the invite, but no link came back, so nobody can use it; the pipe does not retry | `error` `outcome-unknown`: send `invite` again for a new link |
 | 4 | `remove` whose commit went out and whose answer never came | the commit stays staged and a later sync settles it; if it landed, `left` prints then | `error` `outcome-unknown`: check `status` before trying again |
 | 4 | someone joins through a link and their app ends before it syncs again (a CLI `join` that returns before the inviter lets them in) | they are in the room, but their name and identity have not arrived; `status` lists them as "someone (…)", unverified | `joined` once their app next syncs |
@@ -120,6 +120,8 @@ Source of truth: the server's room log for messages and membership; the profile 
 | 4 | held send, outcome 2: the server refused it, or the room ended | core reports `Refused`; nothing was sent | `error` `not-allowed`, "Not sent: ..." |
 | 4 | held send, outcome 3: dropped before any post was tried (the room's members changed; or the connection to that room's own server was lost while it still waited, then `drop_held`) | core reports `NotSent`, or the pipe drops it; nothing was sent and it does not post later | `error` `failed`, "Not sent, because ..." |
 | 4 | held send, outcome 4: a post went out and its answer never came | core reports `Unknown`, drops the text and never retries it; it may be in the room. The pipe cannot settle it: it never prints this profile's own messages, and `socketchat log` cannot open the profile while the pipe holds it | `error` `outcome-unknown`: the sentence says no later event shows it, and to look at the room in the chat screen or with `socketchat log` after the pipe exits, or to ask another member |
+| 4 | a held text's wait ends with no end reported for it | the pipe and `socketchat send` both answer as for outcome 4: it may or may not have been sent (`socketchat send` exits 1) | `error` `outcome-unknown` |
+| 3 | `send_text` returns an earlier held text's error (it sends a room's due held texts first) | cannot happen in the pipe or `socketchat send`: both answer a held send only once nothing is held in its room, and run one command at a time (doc comments on `Client::send_text` and the pipe's `send`) | the text's own answer |
 | 4 | another server fails while this room's text waits or goes | the answer comes from the text's own `HeldEnded`; the pipe and `socketchat send` drop a waiting text only when its own room's server is gone (`Client::protocol_for` is `None`), never because of another server's `disconnected` | `sent` or the text's own error |
 | 4 | the server took a text (held or not) but this app could not save its own copy | the answer comes from the seq the server gave; the failed write is a separate `warning` | `sent` with the server's `seq`, then a `warning` |
 | 4 | an unheld send fails with the request sent and no answer (timeout, dropped) | the post may have landed; the same sentence as a held text's outcome 4 | `error` `outcome-unknown` |
@@ -133,13 +135,13 @@ Source of truth: the server's room log for messages and membership; the profile 
 |---|---|
 | Success of a command | its answer event with the same `id` |
 | Delivery of others' activity | `message`/`file`/`joined`/`left` events |
-| Connection state | `disconnected`/`reconnected` events |
+| Connection state | `disconnected`/`reconnected` events, each naming its server |
 | Errors | `error` events with a code and the CLI's sentence |
 | Alerts | none: the program decides what to show |
 
 ## 4. Flow
 
-Synchronous for commands (one answered at a time, in order; a held `send` prints `held` first and keeps the next command waiting until its answer); asynchronous for everything else (server push wakes `Client::wait`, then `sync`, then events). A message arriving while a command runs stays queued in the connection and is printed right after that command's answer.
+At start: `ready`, the first sync, the catch-up of unread messages and files, then commands. Synchronous for commands (one answered at a time, in order; a held `send` prints `held` first and keeps the next command waiting until its answer); asynchronous for everything else (server push wakes `Client::wait`, then `sync`, then events). A message arriving while a command runs stays queued in the connection and is printed right after that command's answer.
 
 ## 5. Security
 
@@ -171,6 +173,9 @@ The pipe has no model in it. An AI agent that drives the pipe is one more person
 | EOF and `quit` exit 0; a locked profile exits 1 with one error event | `pipe_exits_zero_on_eof_and_on_quit`, `pipe_exits_one_when_the_profile_is_open_elsewhere` | local server + binary | PROVEN |
 | A passphrase that does not open the profile exits 2 with one error event | `pipe_exits_two_on_a_wrong_passphrase` (commit 5ef7947) | local server + binary | PROVEN |
 | A join that completes while the pipe runs prints `room`; a rename prints `renamed` with the old name and every later event uses the new one; a topic and a slow-mode change print `topic` and `settings` | `pipe_reports_a_new_room_and_its_changes` (commit 88b6abb): Bo's join waits, his pipe starts, Ada's `sync` lets him in and `room` prints; Ada renames through core and `renamed` prints `{"group":"Readers","old":"Book club"}`; her `topic` and slow mode of 30 s print; her next message prints with `group` "Readers". Without the mapping, no `room` within 10 s. When `room` says `verified:false`, the test waits for `invite_confirmed` | local server + binary, room changes made through core as the CLI has no command for them | PROVEN |
+| A command's `id` given as a JSON number is echoed as a number, on its answer and on its error | `pipe_echoes_a_number_id_as_a_number` (G-COMMIT): `status` with `"id":7` answers `"id":7`, a `send` to an unknown room with `"id":8` errors with `"id":8`; before, the `status` answer never came (the command was `missing-field` with no id); unit `a_number_id_is_echoed_as_a_number` | local server + binary | PROVEN |
+| A held text whose wait ends with no end reported answers `outcome-unknown`, in the pipe and in `socketchat send` | code: both map `None` with `HeldEnd::Unknown`; no test makes the wait end without an end | code | UNKNOWN |
+| In the chat screen, an unheld send whose answer is lost keeps its words out of the message box and says it may or may not have arrived | `a_send_whose_answer_is_lost_keeps_the_words_out_of_the_box` (socketchat-tui, G-COMMIT; before: the words went back in the box): a `CutProxy` drops the post's answer | local server behind a relay, chat screen code | PROVEN |
 | `close_vote` and `invite_confirmed` print through the binary | serialisation unit test only; no binary test has two admins vote, and `invite_confirmed` shows only when Ada's confirmation lands after Bo's join is reported | code (unit) | UNKNOWN |
 | An unheld `send` the server refuses answers `not-allowed` with the server's reason | `pipe_send_the_server_refuses_is_not_allowed` (commit 5ef7947): with `max_room_messages_mb = 1`, the 60th text of 16 KiB is refused "this room holds this server's limit of 1 MB of messages ..."; before the fix the answer was `failed` | local server + binary | PROVEN |
 | `save` answers `not-allowed` when the server refuses it | code maps `NetError::Refused`; no test makes the server refuse a `save` | code | UNKNOWN |
@@ -205,7 +210,7 @@ The pipe has no model in it. An AI agent that drives the pipe is one more person
 | `invite` and `remove` answer `outcome-unknown` when the request went out and the answer was lost | code maps `post_outcome_unknown`; no binary test cuts a reply in the middle of these requests | code | UNKNOWN |
 | `invite` in a room that lets only admins invite answers `not-allowed` | code only; the CLI cannot set that room setting, and no test drives it | code | UNKNOWN |
 | `remove` with a name two members share answers `failed` with the `name#1a2b` hint | code only; no test has two members with one name | code | UNKNOWN |
-| At start, the pipe prints each room's unread messages and files once, in order, before the first command's answer, and a second start prints none | `pipe_prints_lines_stored_but_unread_once_at_start` (D-COMMIT): Bo's text and file reach Ada's profile through `socketchat sync`, which stores without marking read; Ada's pipe prints `message` and `file` after `ready` and before the `status` answer; a second start prints nothing in 2 s and answers `status` first. Before the catch-up the `status` answer came first and nothing printed | local server + binary | PROVEN |
+| At start, the pipe prints each room's unread messages and files once, in order, before the first command's answer, and a second start prints none | `pipe_prints_lines_stored_but_unread_once_at_start` (commit 63fff5d): Bo's text and file reach Ada's profile through `socketchat sync`, which stores without marking read; Ada's pipe prints `message` and `file` after `ready` and before the `status` answer; a second start prints nothing in 2 s and answers `status` first. Before the catch-up the `status` answer came first and nothing printed | local server + binary | PROVEN |
 | Messages the pipe prints are marked read in the profile | `pipe_marks_what_it_printed_as_read`, commit ecb6282: after the pipe printed "first" and "second", `log --limit 1` shows "bo: second" (it shows "bo: first" without the change). A restarted pipe also printed no `message` in 2 s, which it would not have either way | local server + binary, profile store through `log` | PROVEN |
 | A file sent through one pipe arrives in another as `file` with the sender, name, size, id and mime, and `save` writes the same bytes | `pipe_file_round_trip`, commit 1462956: 200 KiB random file, `sent_file` `size:204800`, Bo's `saved` path holds identical bytes | local server + two binaries, file on disk | PROVEN |
 | A file over the server's limit answers `file-too-large` with core's sentence and the pipe keeps going | `pipe_file_over_the_server_limit_is_refused` (`max_file_mb = 1`, 2 MiB file; a `send` after it answers `sent`), commit 1462956; core: `oversize_file_refused_before_upload` (`FileTooLarge { limit_mb: 1 }`, no chunk stored on the server; before: `Net(Refused(...))`), `other_upload_refusals_are_not_called_too_large`, `size_refusal_tests`, commit 34c0a6b | local server + binary; local server + core client | PROVEN |
@@ -228,4 +233,6 @@ The pipe has no model in it. An AI agent that drives the pipe is one more person
 - **The size refusal is read from the server's sentence:** the protocol carries no code for it, so core matches "this file is larger than this server's limit of N MB" from `socketchat-server` `files::begin`. If the server's words change, the refusal falls back to `not-allowed` with the server's sentence, and `oversize_file_refused_before_upload` fails. Settle with a protocol response that carries the limit; core and server owners.
 - **Unknown file outcomes do not say which stage failed:** a lost upload answer (the room has nothing) and a lost offer answer (the room may have the file) both answer `outcome-unknown`. Settle by having core report the stage; ledgered.
 - **Unproven error paths:** `invite` and `remove` `outcome-unknown`, `invite` `not-allowed` in an admins-only room, and `remove` with a shared name have code but no test. Settle with a core test hook or a `CutProxy` binary test.
+- **Unproven answers added in the final fix wave:** `save` answering `not-allowed` for a server refusal, a held wait that ends with no end reported answering `outcome-unknown`, and `close_vote` and `invite_confirmed` through the binary have code or unit tests only. Settle with a server that refuses a `save`, a core hook that ends a hold silently, and a room with two admins.
+- **A packet-dropping server at start:** the first sync tries every server, so one that drops packets holds the first command for up to 10 s. Settle, if it matters, by starting with the servers that answer and trying the others apart, as the loop already does after the first sync.
 - The rows marked UNKNOWN or FAILED above, each settled by the task named.

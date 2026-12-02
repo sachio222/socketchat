@@ -5,37 +5,62 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// A command's `id`: a string or a number, echoed on its answer as it came.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Id {
+    Text(String),
+    Number(serde_json::Number),
+}
+
+impl Id {
+    /// The id a command line carries, when it is a string or a number.
+    fn of(v: &serde_json::Value) -> Option<Id> {
+        match v {
+            serde_json::Value::String(s) => Some(Id::Text(s.clone())),
+            serde_json::Value::Number(n) => Some(Id::Number(n.clone())),
+            _ => None,
+        }
+    }
+}
+
+impl From<&str> for Id {
+    fn from(s: &str) -> Id {
+        Id::Text(s.into())
+    }
+}
+
 /// A command read from stdin. Each may carry an `id`, which the answer echoes.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
     /// Send a text message to a room.
     Send {
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         text: String,
     },
     /// Send a file to a room.
     SendFile {
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         path: PathBuf,
     },
     /// Save a file a room member sent, as a copy in `dir`.
     Save {
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         /// The file id from the `file` event, as lowercase hex.
         file: String,
         dir: PathBuf,
     },
     /// Make an invite link for a room.
-    Invite { id: Option<String>, group: String },
+    Invite { id: Option<Id>, group: String },
     /// Report a room's members and encryption.
-    Status { id: Option<String>, group: String },
+    Status { id: Option<Id>, group: String },
     /// Remove a member from a room.
     Remove {
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         member: String,
     },
@@ -99,7 +124,7 @@ pub enum Out {
     /// A text message went out.
     Sent {
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         seq: u64,
     },
@@ -108,14 +133,14 @@ pub enum Out {
     /// then later commands wait their turn.
     Held {
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         wait_secs: u64,
     },
     /// A file went out.
     SentFile {
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         file: String,
         name: String,
@@ -124,7 +149,7 @@ pub enum Out {
     /// A file was saved.
     Saved {
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         file: String,
         path: PathBuf,
@@ -132,14 +157,14 @@ pub enum Out {
     /// An invite link was made.
     Invite {
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         link: String,
     },
     /// A room's members and encryption.
     Status {
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         suite: String,
         post_quantum: bool,
@@ -148,7 +173,7 @@ pub enum Out {
     /// A member was removed.
     Removed {
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<Id>,
         group: String,
         member: String,
     },
@@ -218,7 +243,7 @@ pub enum Out {
     /// A command or the connection failed.
     Error {
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<Id>,
         #[serde(skip_serializing_if = "Option::is_none")]
         op: Option<String>,
         code: ErrorCode,
@@ -229,7 +254,7 @@ pub enum Out {
 impl Out {
     /// An `error` event, echoing the command's `id` and `op` when it had them.
     pub fn error(
-        id: Option<String>,
+        id: Option<Id>,
         op: Option<&str>,
         code: ErrorCode,
         text: impl Into<String>,
@@ -264,7 +289,7 @@ pub fn parse(line: &str) -> Result<Command, Out> {
             "Each line must be a JSON object.",
         ));
     };
-    let id = object.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+    let id = object.get("id").and_then(Id::of);
     let Some(op_value) = object.get("op") else {
         return Err(Out::error(
             id,
@@ -322,6 +347,34 @@ mod tests {
                 text: "hi".into()
             }
         );
+    }
+
+    #[test]
+    fn a_number_id_is_echoed_as_a_number() {
+        let c = parse(r#"{"op":"status","id":7,"group":"Demo"}"#).unwrap();
+        let id = Some(Id::Number(7.into()));
+        assert_eq!(
+            c,
+            Command::Status {
+                id: id.clone(),
+                group: "Demo".into()
+            }
+        );
+        assert_eq!(
+            line(&Out::Sent {
+                id,
+                group: "Demo".into(),
+                seq: 3
+            }),
+            "{\"ev\":\"sent\",\"id\":7,\"group\":\"Demo\",\"seq\":3}\n"
+        );
+        let out = parse(r#"{"op":"dance","id":2.5}"#).unwrap_err();
+        assert!(line(&out).contains("\"id\":2.5"), "{}", line(&out));
+        // Any other kind of id is not one: the error cannot echo it.
+        let out = parse(r#"{"op":"status","id":true,"group":"Demo"}"#).unwrap_err();
+        let v: serde_json::Value = serde_json::from_str(&line(&out)).unwrap();
+        assert_eq!(v["code"], "missing-field", "{v}");
+        assert!(v.get("id").is_none(), "{v}");
     }
 
     #[test]

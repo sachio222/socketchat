@@ -19,8 +19,8 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use socketchat_core::client::{
-    file_save_line, invite_line, save_arg, server_text, Client, Event, GroupSummary, SendOutcome,
-    UpdateCheck, Verification,
+    file_save_line, invite_line, post_outcome_unknown, save_arg, server_text, Client, Event,
+    GroupSummary, SendOutcome, UpdateCheck, Verification,
 };
 use socketchat_core::close::{close_needed, CloseOutcome};
 use socketchat_core::keys::{fingerprint_text, Key};
@@ -34,6 +34,10 @@ use socketchat_core::CoreError;
 use socketchat_proto::msg::GroupId;
 use socketchat_proto::InviteLink;
 use tokio::sync::mpsc;
+
+/// Said when a text's post went out and its answer never came: it may be
+/// in the room, so its words do not go back in the box.
+const SEND_UNKNOWN: &str = "The connection dropped while your message was going, so it may or may not have arrived. It will not be sent again on its own.";
 
 use crate::app::{
     details_lines, encryption_text, ended_hint, forget_question, forgot_text, held_line,
@@ -820,7 +824,9 @@ impl Screen {
         if let Err(e) = r {
             if e.starts_with(UNREACHABLE_LEAD) {
                 self.app.status = Some(format!("{e} Type /servers to see your servers."));
-            } else if self.client.connected() {
+            } else if self.client.connected() || e == SEND_UNKNOWN {
+                // A message that may or may not have arrived matters more
+                // than the note that the app is reconnecting.
                 self.app.status = Some(e);
             } else {
                 self.app.status = Some(offline_note(self.client.dropped_server()));
@@ -927,6 +933,10 @@ impl Screen {
                 self.app.status = Some(held_line(wait_secs));
                 Ok(())
             }
+            // The post went out and its answer never came: it may be in
+            // the room, so the words stay out of the box, where Enter would
+            // send them twice.
+            Err(e) if post_outcome_unknown(&e) => Err(SEND_UNKNOWN.into()),
             Err(e) => {
                 // Nothing was sent: give the words back to edit or retry.
                 if self.app.input.is_empty() {
@@ -2134,6 +2144,35 @@ mod tests {
             .await;
         assert_eq!(s.app.input, "hello there");
         assert!(s.app.status.is_some());
+    }
+
+    /// A text whose post went out and whose answer never came may be in
+    /// the room, so its words do not go back in the box to be sent twice,
+    /// and the status line says it may or may not have arrived.
+    #[tokio::test]
+    async fn a_send_whose_answer_is_lost_keeps_the_words_out_of_the_box() {
+        let srv = socketchat_testkit::TestServer::start().await;
+        let proxy = socketchat_testkit::CutProxy::start(srv.addr()).await;
+        let mut link = srv.server_invite();
+        link.port = proxy.port;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client =
+            Client::create_profile(dir.path(), socketchat_testkit::passphrase(), "Ada")
+                .await
+                .unwrap();
+        client.join(&link).await.unwrap();
+        let g = client.create_group("Room").await.unwrap();
+        let mut s = Screen::new(client);
+        s.act(Action::Select(g)).await;
+        proxy.arm();
+        s.act(Action::Send(g, "hello there".into())).await;
+        assert_eq!(s.app.input, "");
+        assert_eq!(
+            s.app.status.as_deref(),
+            Some(super::SEND_UNKNOWN),
+            "{:?}",
+            s.app.status
+        );
     }
 
     #[test]

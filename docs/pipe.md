@@ -1,6 +1,6 @@
 # socketchat pipe
 
-`socketchat pipe` is for a program that wants to stay connected to Socketchat, such as a web page or an AI agent. It opens your profile once, stays connected, reads one JSON command per line on standard input and prints one JSON event per line on standard output. A message someone sends arrives on standard output within seconds, without the program asking.
+`socketchat pipe` is for a program that wants to stay connected to Socketchat, such as a web page or an AI agent. It opens your profile once, stays connected, reads one JSON command per line on standard input and prints one JSON event per line on standard output. A message someone sends arrives on standard output at once, without the program asking.
 
 This page lists every command, event and error code. The rules behind them, with how each failure is handled, are in [docs/contracts/pipe-mode.md](contracts/pipe-mode.md).
 
@@ -25,7 +25,7 @@ A profile can be open in one place at a time. While the chat screen has it open,
 - Each line is one JSON object in UTF-8, ended by `\n`. A line may be up to 2 MiB.
 - Blank lines are skipped.
 - A line that is too long, is not valid UTF-8 or is not a JSON object is answered with an `error` event, code `bad-json`. The process keeps running.
-- Any command may carry an `id`, a string. The event that answers the command, and an `error` for it, repeats the `id`.
+- Any command may carry an `id`, a string or a number. The event that answers the command, and an `error` for it, repeats the `id` as it came.
 - Commands are answered one at a time, in the order they arrive.
 - A room is named by `group`, matched by name and ignoring case, as `socketchat send --group` does.
 - Standard input ending, or a `quit` command, ends the process with exit code 0 once the command in progress has been answered.
@@ -72,7 +72,7 @@ Events that answer a command repeat its `id` when it had one. Later versions may
 | `invite` | `group`, `link` | An invite link was made. Anyone who holds the link can join. |
 | `status` | `group`, `suite`, `post_quantum`, `members` | A room's encryption and members. Each member has `name`, `verified`, `admin` and `you`. |
 | `removed` | `group`, `member` | A member was removed. |
-| `message` | `group`, `from`, `text`, `at`, `seq`, `notice` | Someone else's message, or a room notice when `notice` is true. `at` is Unix seconds. |
+| `message` | `group`, `from`, `text`, `at`, `seq`, `notice` | Someone else's message. `at` is Unix seconds. `notice` is false: room notices do not print, and the changes they describe arrive as events of their own. |
 | `file` | `group`, `from`, `file`, `name`, `size`, `mime` | Someone offered a file. Pass its `file` to `save`. `mime` is the sender's word for the kind of file. |
 | `joined` | `group`, `name`, `verified` | A member appeared in a room. |
 | `left` | `group`, `name` | A member left a room. |
@@ -88,7 +88,7 @@ Events that answer a command repeat its `id` when it had one. Later versions may
 | `closed` | `group` | A room this profile was in is gone: it closed, or this profile was removed. Its messages are then deleted from this computer, as every other `socketchat` command deletes them. |
 | `error` | `id`, `op`, `code`, `text` | A command or the connection failed. `id` and `op` are present when the command had them. |
 
-When `pipe` starts, it first prints every message and file that reached the profile and has not been read, room by room and oldest first, including any the chat screen or `socketchat sync` fetched. Only then does it read commands. A `message` or `file` event prints once: after it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While a server cannot be reached, `pipe` keeps reading commands, rooms on your other servers keep arriving at once, and `pipe` tries that server again every second without holding anything else up.
+When `pipe` starts, it first prints every message and file that reached the profile and has not been read, room by room and oldest first, including any the chat screen or `socketchat sync` fetched. Only then does it read commands. A `message` or `file` event prints once: after it prints, a restart does not print it again. Anything that happens in a room arrives at once by push, and a quiet connection checks in once a minute. While a server cannot be reached, `pipe` keeps reading commands, messages in rooms on your other servers keep arriving at once, and `pipe` tries that server again every second without holding anything else up.
 
 ## Errors
 
@@ -99,7 +99,7 @@ An `error` event has a `code` for the program and a `text` sentence for a person
 | `bad-json` | The line was not a JSON object, was too long or was not valid UTF-8. |
 | `unknown-op` | The `op` is not one of the commands above. |
 | `missing-field` | The command left out a field, or gave one of the wrong kind. |
-| `no-such-group` | No room has that name. |
+| `no-such-group` | No room has that name, or more than one room has it. |
 | `no-such-member` | No member of the room has that name. |
 | `no-such-file` | No file in the room has that id. |
 | `file-too-large` | The file is over the server's size limit. The `text` gives the limit. |

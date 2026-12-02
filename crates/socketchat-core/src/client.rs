@@ -4559,6 +4559,13 @@ impl Client {
     /// Sends a text message to a group. When the room limits fast posting,
     /// the text waits here and goes, after any texts already waiting in
     /// that room, on a later sync once the server allows it.
+    ///
+    /// An error can belong to an earlier text, not this one: texts already
+    /// held in the room that are due go first, and if one of them fails,
+    /// its error comes back here before this text is tried. A caller that
+    /// reads the error as this text's own outcome must first wait until
+    /// [`Client::held`] is 0 for the room, as `socketchat send` and the
+    /// pipe do.
     pub async fn send_text(&mut self, gid: GroupId, text: &str) -> Result<SendOutcome, CoreError> {
         let text = crate::sanitize::clean_text(text);
         if text.trim().is_empty() {
