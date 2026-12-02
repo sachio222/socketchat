@@ -304,7 +304,12 @@ impl Server {
             loop {
                 tokio::select! {
                     _ = sweep_stop.changed() => break,
-                    _ = every.tick() => retention::sweep(&sweeper),
+                    // On a blocking thread: the sweep takes the database
+                    // lock a batch at a time and lets requests in between.
+                    _ = every.tick() => {
+                        let state = sweeper.clone();
+                        let _ = tokio::task::spawn_blocking(move || retention::sweep(&state)).await;
+                    }
                 }
             }
         });
