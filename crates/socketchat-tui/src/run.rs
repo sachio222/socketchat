@@ -56,6 +56,15 @@ const NEW_NOT_SENT_AFTER: &str = "Your new message was not sent, because the con
 
 /// Said when a held text was not sent because the room's members changed.
 const NOT_SENT: &str = "Not sent, because the people in this room changed while it waited. Send it again if you still want to.";
+
+/// The same, when words are already in the box: the held text goes on the
+/// line after them.
+const NOT_SENT_AFTER: &str = "Not sent, because the people in this room changed while it waited. It is back in the message box, on the line after the words already there.";
+
+/// Said after the error when a text that was not sent goes back in the box
+/// after words already there.
+const BACK_AFTER: &str =
+    "Your message was not sent. It is back in the message box, on the line after the words already there.";
 use crate::commands::{Command, Setting};
 use crate::theme::{pick_theme, Theme, ThemeName, THEMES};
 use crate::ui::{draw, fit, GroupView, LineView, MemberLine, ViewModel};
@@ -804,12 +813,19 @@ impl Screen {
             // A line in the room it came through says so too.
             Event::Invited(r) => self.app.status = Some(invite_line(&r)),
             // A held text that waited past a change in who is in the room:
-            // the words come back to the box when it is empty.
+            // the words come back to the box, on the line after any words
+            // already there.
             Event::NotSent { group, text } => {
-                if Some(group) == self.app.selected && self.app.input.is_empty() {
+                if Some(group) != self.app.selected {
+                    self.app.status = Some(NOT_SENT.into());
+                } else if self.app.input.is_empty() {
                     self.app.input = text;
+                    self.app.status = Some(NOT_SENT.into());
+                } else {
+                    self.app.input.push('\n');
+                    self.app.input.push_str(&text);
+                    self.app.status = Some(NOT_SENT_AFTER.into());
                 }
-                self.app.status = Some(NOT_SENT.into());
             }
             _ => {}
         }
@@ -870,16 +886,21 @@ impl Screen {
     /// Shows an action's error on the status line.
     fn report(&mut self, r: Result<(), String>) {
         if let Err(e) = r {
-            if e.starts_with(UNREACHABLE_LEAD) {
-                self.app.status = Some(format!("{e} Type /servers to see your servers."));
-            } else if self.client.connected() || e == SEND_UNKNOWN {
-                // A message that may or may not have arrived matters more
-                // than the note that the app is reconnecting.
-                self.app.status = Some(e);
-            } else {
-                self.app.status = Some(offline_note(self.client.dropped_server()));
-                self.offline_note = true;
-            }
+            self.app.status = Some(self.error_line(e));
+        }
+    }
+
+    /// What the status line says for an action's error.
+    fn error_line(&mut self, e: String) -> String {
+        if e.starts_with(UNREACHABLE_LEAD) {
+            format!("{e} Type /servers to see your servers.")
+        } else if self.client.connected() || e == SEND_UNKNOWN {
+            // A message that may or may not have arrived matters more
+            // than the note that the app is reconnecting.
+            e
+        } else {
+            self.offline_note = true;
+            offline_note(self.client.dropped_server())
         }
     }
 
@@ -1026,8 +1047,15 @@ impl Screen {
                 // Nothing was sent: give the words back to edit or retry.
                 if self.app.input.is_empty() {
                     self.app.input = text;
+                    return Err(e.to_string());
                 }
-                Err(e.to_string())
+                // Words are already in the box (typed meanwhile, or an
+                // earlier text's): these go on the line after them.
+                self.app.input.push('\n');
+                self.app.input.push_str(&text);
+                let line = self.error_line(e.to_string());
+                self.app.status = Some(format!("{line} {BACK_AFTER}"));
+                Ok(())
             }
         }
     }
@@ -2242,6 +2270,49 @@ mod tests {
         assert!(s.app.status.is_some());
     }
 
+    /// A text that surely was not sent goes back in the box. When words
+    /// are already there, it goes on the line after them, and the status
+    /// line says so, after the error.
+    #[tokio::test]
+    async fn text_that_fails_to_send_goes_after_words_already_in_the_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::create_profile(dir.path(), "test passphrase", "Ada")
+            .await
+            .unwrap();
+        let mut s = Screen::new(client);
+        s.app.input = "draft words".into();
+        s.act(Action::Send(GroupId([1; 16]), "hello there".into()))
+            .await;
+        assert_eq!(s.app.input, "draft words\nhello there");
+        let status = s.app.status.clone().unwrap_or_default();
+        assert!(status.ends_with(super::BACK_AFTER), "{status}");
+        assert!(status.len() > super::BACK_AFTER.len(), "no error: {status}");
+    }
+
+    /// A held text that ends not sent while words are already in the box
+    /// (the person typed more, or a new text's words came back first) goes
+    /// on the line after them, and the status line says where it is.
+    #[tokio::test]
+    async fn a_held_text_not_sent_goes_after_words_already_in_the_box() {
+        let srv = socketchat_testkit::TestServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client =
+            Client::create_profile(dir.path(), socketchat_testkit::passphrase(), "Ada")
+                .await
+                .unwrap();
+        client.join(&srv.server_invite()).await.unwrap();
+        let g = client.create_group("Room").await.unwrap();
+        let mut s = Screen::new(client);
+        s.act(Action::Select(g)).await;
+        s.app.input = "new words".into();
+        s.on_events(vec![Event::NotSent {
+            group: g,
+            text: "earlier words".into(),
+        }]);
+        assert_eq!(s.app.input, "new words\nearlier words");
+        assert_eq!(s.app.status.as_deref(), Some(super::NOT_SENT_AFTER));
+    }
+
     /// A text whose post went out and whose answer never came may be in
     /// the room, so its words do not go back in the box to be sent twice,
     /// and the status line says it may or may not have arrived.
@@ -2902,13 +2973,15 @@ mod tests {
             bo.app.status.as_deref(),
             Some("Not sent, because the people in this room changed while it waited. Send it again if you still want to.")
         );
-        // Words already in the box stay; the status line still says it.
+        // Words already in the box stay, and the held text's words go on
+        // the line after them; the status line says where they are.
         bo.app.input = "typing".into();
         bo.on_event(Event::NotSent {
             group: g,
             text: "another".into(),
         });
-        assert_eq!(bo.app.input, "typing");
+        assert_eq!(bo.app.input, "typing\nanother");
+        assert_eq!(bo.app.status.as_deref(), Some(super::NOT_SENT_AFTER));
     }
 
     /// On a server from before 0.5.2, /settings says it cannot keep them.

@@ -4,6 +4,10 @@ Each release of socketchat has a section here. Version numbers follow [Semantic 
 
 ## Unreleased
 
+### Changed
+
+- **A message that comes back to the message box is no longer lost when the box holds words**: in the chat screen, a message that was not sent, or a held message the room's changed members kept back, now goes back in the message box on the line after any words already there, and the bottom line says so. Before, its words were dropped when the box was not empty.
+
 ### Security
 
 - **A slow or silent server no longer holds up rooms on your other servers**: in `socketchat pipe` and the chat screen, a server that sends nothing for 2 seconds while Socketchat waits for its answer, or takes more than 2 seconds to open a connection, now holds up your other rooms for those 2 seconds once. Before, it held up every room and command for 30 seconds or more each time. Socketchat then counts that server as offline (`disconnected` in `pipe`, "offline" in the chat screen's header) and tries it again every second without making anything else wait, as `pipe` already did for a server that refused connections. On a slow network that keeps working, answers still arrive: any byte from the server starts the 2 seconds again, and a large message gets time to upload first. One-shot commands such as `socketchat send` keep the longer limits, 10 seconds to connect and 30 seconds for each answer, because nothing else waits on them. A server that keeps answering, but slowly, can still hold up every room: one that sends a few bytes at a time for up to 30 seconds for each answer, and one that answers each request just inside 2 seconds for up to 2 seconds per request. [docs/pipe.md](docs/pipe.md) lists both under "What an attacker can cause".
