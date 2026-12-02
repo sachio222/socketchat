@@ -361,11 +361,16 @@ impl Screen {
         }
     }
 
-    /// Takes a try to reach a server that was down. A server that answered
-    /// is synced at once, so what came while it was down shows now; one
-    /// that did not is tried again on the next turn.
+    /// Takes a try to reach a server that was down. The try opened the
+    /// connection and signed in apart from the loop, so taking it waits on
+    /// nothing. A server that answered is synced at once, so what came
+    /// while it was down shows now; one that did not is tried again after
+    /// its wait.
     async fn reached(&mut self, tried: socketchat_core::client::Dialed) {
-        if self.client.adopt(tried).await.is_ok() {
+        let id = tried.server_id();
+        let ok = self.client.adopt(tried).await.is_ok();
+        self.redial.tried(id, ok);
+        if ok {
             self.sync().await;
         } else {
             for ev in self.client.take_events() {

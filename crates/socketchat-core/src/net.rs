@@ -15,7 +15,7 @@ use socketchat_proto::msg::{
 };
 use socketchat_proto::{FrameDecoder, Token, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -228,6 +228,65 @@ impl Heard {
     }
 }
 
+/// The TCP stream under TLS, noting when bytes arrive. TLS hands on a
+/// record only once all of it is in, up to 16 KiB, which takes seconds on
+/// a slow link; the quiet limit counts bytes off the wire instead.
+struct Stamped {
+    tcp: TcpStream,
+    heard: Arc<Heard>,
+}
+
+impl AsyncRead for Stamped {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.tcp).poll_read(cx, buf);
+        if matches!(r, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.heard.now();
+        }
+        r
+    }
+}
+
+impl AsyncWrite for Stamped {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.tcp).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.tcp).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
 struct Link {
     out: mpsc::UnboundedSender<Vec<u8>>,
     pending: Pending,
@@ -288,6 +347,11 @@ async fn open(
         .await
         .map_err(|e| NetError::Io(io_reason(&e)))?;
     let _ = tcp.set_nodelay(true);
+    let heard = Arc::new(Heard::new());
+    let tcp = Stamped {
+        tcp,
+        heard: heard.clone(),
+    };
     let seen = Arc::new(Mutex::new(None));
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -352,9 +416,8 @@ async fn open(
 
     let pending: Pending = Default::default();
     let alive = Arc::new(AtomicBool::new(true));
-    let heard = Arc::new(Heard::new());
     let (push_tx, push_rx) = mpsc::unbounded_channel();
-    let (p2, a2, h2) = (pending.clone(), alive.clone(), heard.clone());
+    let (p2, a2) = (pending.clone(), alive.clone());
     let reader = tokio::spawn(async move {
         'read: loop {
             loop {
@@ -376,10 +439,7 @@ async fn open(
             }
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    h2.now();
-                    dec.push(&buf[..n]);
-                }
+                Ok(n) => dec.push(&buf[..n]),
             }
         }
         a2.store(false, Ordering::SeqCst);

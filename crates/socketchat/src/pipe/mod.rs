@@ -113,16 +113,21 @@ fn drain(c: &mut Client, roster: &mut Roster, watch: Option<GroupId>) -> Result<
     Ok(Pumped { ends })
 }
 
-/// Takes a try to reach a server that was down. A server that answered is
-/// synced at once: what came while it was down prints now, and so does
-/// `reconnected`. One that did not is tried again on the next turn.
+/// Takes a try to reach a server that was down. The try opened the
+/// connection and signed in apart from the loop, so taking it waits on
+/// nothing. A server that answered is synced at once: what came while it
+/// was down prints now, and so does `reconnected`. One that did not is
+/// tried again after its wait (`Links::retry`).
 async fn reached(
     c: &mut Client,
     roster: &mut Roster,
     tried: Dialed,
     watch: Option<GroupId>,
 ) -> Result<Pumped, Fail> {
-    if c.adopt(tried).await.is_ok() {
+    let id = tried.server_id();
+    let ok = c.adopt(tried).await.is_ok();
+    roster.links.tried(id, ok);
+    if ok {
         pump(c, roster, watch).await
     } else {
         drain(c, roster, watch)

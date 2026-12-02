@@ -4,15 +4,12 @@
 //! the others.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use socketchat_core::client::{Client, Dialed};
+use socketchat_core::retry::Backoff;
 use tokio::task::{Id, JoinSet};
 
 use super::protocol::Out;
-
-/// How long the pipe waits before it tries a server that is down again.
-pub(super) const RETRY: Duration = Duration::from_secs(1);
 
 /// Which servers are down, and the tries under way to reach them.
 pub(super) struct Links {
@@ -22,6 +19,8 @@ pub(super) struct Links {
     tries: JoinSet<Dialed>,
     /// The server each try is for.
     trying: HashMap<Id, i64>,
+    /// How long to wait before each server's next try.
+    backoff: Backoff,
 }
 
 impl Links {
@@ -30,6 +29,7 @@ impl Links {
             down: HashMap::new(),
             tries: JoinSet::new(),
             trying: HashMap::new(),
+            backoff: Backoff::new(),
         }
     }
 
@@ -54,6 +54,7 @@ impl Links {
                 }
             } else if let std::collections::hash_map::Entry::Vacant(e) = self.down.entry(l.id) {
                 e.insert(l.text.clone());
+                self.backoff.down(l.id);
                 outs.push(Out::Disconnected {
                     server: Some(l.text),
                 });
@@ -62,19 +63,30 @@ impl Links {
         outs
     }
 
-    /// Starts a try, `RETRY` from now, for each server that is down and has
-    /// none under way.
+    /// Starts a try for each server that is down and has none under way,
+    /// after that server's wait (`Backoff`: 1 s, doubling after each failed
+    /// try, up to 60 s).
     pub(super) fn retry(&mut self, c: &Client) {
         for &id in self.down.keys() {
             if self.trying.values().any(|&t| t == id) {
                 continue;
             }
             let Some(dial) = c.dial(id) else { continue };
+            let wait = self.backoff.delay(id);
             let task = self.tries.spawn(async move {
-                tokio::time::sleep(RETRY).await;
+                tokio::time::sleep(wait).await;
                 dial.await
             });
             self.trying.insert(task.id(), id);
+        }
+    }
+
+    /// Notes how a try for `id` went: `ok` when its connection was taken.
+    pub(super) fn tried(&mut self, id: i64, ok: bool) {
+        if ok {
+            self.backoff.connected(id);
+        } else {
+            self.backoff.failed(id);
         }
     }
 

@@ -14,6 +14,7 @@ pub mod keys;
 pub mod net;
 mod perms;
 pub mod provider;
+pub mod retry;
 pub mod sanitize;
 pub mod settings;
 pub mod store;

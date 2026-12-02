@@ -372,11 +372,63 @@ pub struct RoomDetails {
     pub post_quantum: bool,
 }
 
-/// What a [`Client::dial`] found: a connection to hand to
-/// [`Client::adopt`], or why there is none.
+/// What a [`Client::dial`] found: a connection, already signed in, to
+/// hand to [`Client::adopt`], or why there is none.
 pub struct Dialed {
     server_id: i64,
     conn: Result<Conn, NetError>,
+    /// The keys the dial signed in with, or tried to: adopting signs in
+    /// only with keys added since.
+    tried: Vec<Key>,
+}
+
+/// The keys a connection to one server signs in with.
+struct SignIn {
+    /// The account key. A server that no longer knows it (it was set up
+    /// again) refuses it, which does not stop the connection.
+    account: Option<KeyPair>,
+    /// The key of each room on the server; a refusal there does not stop
+    /// the connection either.
+    rooms: Vec<KeyPair>,
+    /// The keys of joins still waiting; any error is passed over.
+    waiting: Vec<KeyPair>,
+}
+
+impl SignIn {
+    fn keys(&self) -> Vec<Key> {
+        self.account
+            .iter()
+            .chain(&self.rooms)
+            .chain(&self.waiting)
+            .map(KeyPair::public)
+            .collect()
+    }
+
+    /// Leaves out the keys in `done`.
+    fn without(self, done: &[Key]) -> SignIn {
+        let keep = |k: &KeyPair| !done.contains(&k.public());
+        SignIn {
+            account: self.account.filter(keep),
+            rooms: self.rooms.into_iter().filter(keep).collect(),
+            waiting: self.waiting.into_iter().filter(keep).collect(),
+        }
+    }
+
+    /// Signs in on `c` with every key. Only an error that is not a
+    /// refusal, on the account or a room key, stops it.
+    async fn on(&self, c: &Conn) -> Result<(), NetError> {
+        for k in self.account.iter().chain(&self.rooms) {
+            if let Err(e) = c.prove(k).await {
+                if !matches!(e, NetError::Refused(_)) {
+                    return Err(e);
+                }
+            }
+        }
+        for k in &self.waiting {
+            let _ = c.prove(k).await;
+        }
+        Ok(())
+    }
 }
 
 impl Dialed {
@@ -1321,7 +1373,7 @@ impl Client {
                 limits,
             )
             .await;
-            self.take_conn(&row, c).await?;
+            self.take_conn(&row, c, &[]).await?;
         }
         Ok(self.conns.get_mut(&server_id).expect("inserted above"))
     }
@@ -1335,12 +1387,34 @@ impl Client {
             .ok_or_else(|| CoreError::Other("unknown server".into()))
     }
 
+    /// The keys a connection to `row` signs in with.
+    fn sign_in_keys(&self, row: &ServerRow) -> Result<SignIn, CoreError> {
+        Ok(SignIn {
+            account: row.account.clone(),
+            rooms: self
+                .groups
+                .values()
+                .filter(|g| g.row.server_id == row.id)
+                .map(|g| g.row.key.clone())
+                .collect(),
+            waiting: self
+                .store
+                .pending_joins()?
+                .into_iter()
+                .filter(|p| p.server_id == row.id)
+                .map(|p| p.key)
+                .collect(),
+        })
+    }
+
     /// Puts a new connection to `row` in place of the old one, signed in
-    /// with every key this client uses there, or says why it failed.
+    /// with every key this client uses there but those in `done`, or says
+    /// why it failed.
     async fn take_conn(
         &mut self,
         row: &ServerRow,
         c: Result<Conn, NetError>,
+        done: &[Key],
     ) -> Result<(), CoreError> {
         let server_id = row.id;
         // Entries the old connection already received stay readable.
@@ -1350,30 +1424,9 @@ impl Client {
             Ok(c) => c,
             Err(e) => return Err(self.connect_failed(row, e)),
         };
-        // An account the server no longer knows (it was set up again)
-        // must not stop the connection: a new server invite replaces it.
-        if let Some(a) = &row.account {
-            if let Err(e) = c.prove(a).await {
-                if !matches!(e, NetError::Refused(_)) {
-                    return Err(self.connect_failed(row, e));
-                }
-            }
-        }
-        for g in self
-            .groups
-            .values()
-            .filter(|g| g.row.server_id == server_id)
-        {
-            if let Err(e) = c.prove(&g.row.key).await {
-                if !matches!(e, NetError::Refused(_)) {
-                    return Err(self.connect_failed(row, e));
-                }
-            }
-        }
-        for p in self.store.pending_joins()? {
-            if p.server_id == server_id {
-                let _ = c.prove(&p.key).await;
-            }
+        let keys = self.sign_in_keys(row)?.without(done);
+        if let Err(e) = keys.on(&c).await {
+            return Err(self.connect_failed(row, e));
         }
         self.conns.insert(server_id, c);
         self.last_error.remove(&server_id);
@@ -1402,13 +1455,26 @@ impl Client {
             open: crate::net::OPEN_LIMIT,
             ..self.limits
         };
+        // Signing in happens here too, apart from the client: a server that
+        // opens and then answers nothing holds up only this try.
+        let keys = self.sign_in_keys(&row).ok()?;
         Some(async move {
-            let conn = Conn::connect_with(&row.host, row.port, row.cert_fpr, cap, limits).await;
-            Dialed { server_id, conn }
+            let tried = keys.keys();
+            let conn =
+                match Conn::connect_with(&row.host, row.port, row.cert_fpr, cap, limits).await {
+                    Ok(c) => keys.on(&c).await.map(|()| c),
+                    Err(e) => Err(e),
+                };
+            Dialed {
+                server_id,
+                conn,
+                tried,
+            }
         })
     }
 
-    /// Takes the connection a [`Client::dial`] made and signs in on it, or
+    /// Takes the connection a [`Client::dial`] made, already signed in (it
+    /// signs in here only with keys added since the dial began), or
     /// records why it failed, as the server's state in
     /// [`Client::servers`]. A server already connected again meanwhile keeps
     /// its connection, and the new one is dropped.
@@ -1417,7 +1483,7 @@ impl Client {
             return Ok(());
         }
         let row = self.server_row(d.server_id)?;
-        self.take_conn(&row, d.conn).await
+        self.take_conn(&row, d.conn, &d.tried).await
     }
 
     async fn request(&mut self, server_id: i64, req: Request) -> Result<Response, CoreError> {

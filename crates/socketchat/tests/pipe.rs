@@ -1548,6 +1548,13 @@ fn pipe_keeps_rooms_and_commands_moving_while_a_connected_server_goes_silent() {
     });
     assert_eq!(st["group"], "Demo", "{st}");
     assert!(relay.swallowed() > 0, "the pipe never asked B anything");
+    // The pipe says which server it gave up on: B, as Ada reaches it.
+    let b_name = format!("127.0.0.1:{}", relay.port);
+    assert!(
+        seen.iter()
+            .any(|e| e["ev"] == "disconnected" && e["server"] == b_name.as_str()),
+        "no disconnected for {b_name}: {seen:?}"
+    );
 }
 
 /// The ended rooms a profile still holds, with how many lines each keeps,
@@ -1763,4 +1770,109 @@ fn pipe_prints_lines_stored_but_unread_once_at_start() {
     again.send(r#"{"op":"status","id":"s","group":"Demo"}"#);
     let e = again.next_event(SECS);
     assert_eq!(e["id"], "s", "nothing before the answer: {e}");
+}
+
+/// A listener on `port` with the certificate of the server whose data is
+/// in `dir`: it answers each Hello with `HelloOk` and then never answers
+/// anything else, keeping the connection open. Gives the number of
+/// connections it said hello on.
+fn hello_then_silent(
+    dir: &std::path::Path,
+    port: u16,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use socketchat_proto::msg::{from_body, to_frame, ClientFrame, ServerFrame};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let acceptor = socketchat_server::tls::acceptor(dir).unwrap();
+    let listener = blackhole(port);
+    listener.set_nonblocking(true).unwrap();
+    let hellos = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = hellos.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, seen) = (acceptor.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut dec = socketchat_proto::FrameDecoder::default();
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        while let Ok(Some(b)) = dec.next_frame() {
+                            if let Ok(ClientFrame::Hello { version }) = from_body::<ClientFrame>(&b)
+                            {
+                                seen.fetch_add(1, SeqCst);
+                                let ok = to_frame(&ServerFrame::HelloOk { version }).unwrap();
+                                if tls.write_all(&ok).await.is_err() || tls.flush().await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => dec.push(&buf[..n]),
+                        }
+                    }
+                });
+            }
+        });
+    });
+    hellos
+}
+
+/// Server B stops, and a listener with its certificate takes its port: it
+/// says hello and then answers nothing. The pipe keeps trying B apart from
+/// the loop, and the room on A is never held up by those tries: over about
+/// 15 s, each of Ada's messages prints within 3 s, and at most one waits
+/// longer than 300 ms (a message prints within milliseconds otherwise).
+#[test]
+fn pipe_is_not_held_up_by_a_server_that_says_hello_then_nothing() {
+    let (_a, _home, ada, bo) = demo_room();
+    let mut b = server();
+    let link = server_invite(&b);
+    let port = port_of(&link);
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&bo, &["new", "Solo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"status","group":"Solo"}"#);
+    p.wait_for("status", SECS);
+    stop_server(&mut b);
+    let hellos = hello_then_silent(b.dir.path(), port);
+    let d = p.wait_for("disconnected", SECS);
+    assert_eq!(d["server"], format!("127.0.0.1:{port}").as_str(), "{d}");
+    let mut waits = Vec::new();
+    for n in 1..=5 {
+        let text = format!("ping {n}");
+        let o = run(&ada, &["send", "--group", "Demo", &text]);
+        assert!(o.status.success(), "{}", out(&o));
+        let sent = Instant::now();
+        let end = sent + Duration::from_secs(3);
+        let m = loop {
+            let e = p.next_event(end.saturating_duration_since(Instant::now()));
+            assert_ne!(e["ev"], "reconnected", "B never signs anyone in: {e}");
+            if e["ev"] == "message" {
+                break e;
+            }
+        };
+        waits.push(sent.elapsed());
+        assert_eq!(m["text"], text.as_str(), "{m}");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let tried = hellos.load(std::sync::atomic::Ordering::SeqCst);
+    println!("waits: {waits:?}; B said hello {tried} times");
+    assert!(tried > 0, "the pipe never tried B again");
+    let slow = waits
+        .iter()
+        .filter(|w| **w > Duration::from_millis(300))
+        .count();
+    assert!(slow <= 1, "{slow} messages waited over 300 ms: {waits:?}");
 }

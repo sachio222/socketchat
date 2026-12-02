@@ -498,15 +498,17 @@ async fn a_server_slow_to_say_hello_does_not_hold_up_a_sync_of_the_others() {
 
 /// A slow but honest link is not cut off: a sync whose answers take longer
 /// than the quiet limit to arrive, with bytes coming all the way, ends
-/// with every text in and the connection still up.
+/// with every text in and the connection still up. At 1 KiB every 250 ms,
+/// one 16 KiB TLS record takes 4 s to arrive whole, so the quiet limit has
+/// to count bytes off the wire, not whole records.
 #[tokio::test]
 async fn a_slow_link_that_keeps_sending_is_not_cut_off() {
     let s = TestServer::start().await;
-    // 2 KiB every 50 ms: about 40 KB/s from the server.
+    // 1 KiB every 250 ms: about 4 KB/s, 32 kbit/s, from the server.
     let slow = socketchat_testkit::TrickleProxy::start(
         s.addr(),
-        2048,
-        std::time::Duration::from_millis(50),
+        1024,
+        std::time::Duration::from_millis(250),
     )
     .await;
     let mut link = s.server_invite();
@@ -520,7 +522,7 @@ async fn a_slow_link_that_keeps_sending_is_not_cut_off() {
         .unwrap();
     settle(&mut [&mut a, &mut b]).await;
     a.take_events();
-    let sent: Vec<String> = (0..8)
+    let sent: Vec<String> = (0..2)
         .map(|n| format!("{n}{}", "x".repeat(15_000)))
         .collect();
     for t in &sent {
