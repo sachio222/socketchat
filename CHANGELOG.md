@@ -24,6 +24,7 @@ This release adds `socketchat pipe`, for programs such as a web page or an AI ag
 
 ### Security
 
+- **Failures someone causes on purpose no longer mislead a program**: whoever controls a server in your profile, or the network to it, can cut connections, answer every request with an error, or drop packets. `socketchat pipe` answers each of these so a cut connection never makes the pipe post a message twice, and one bad server never stops your other rooms, and it refuses a room name two rooms share, keeps a received file inside the folder you named, and shows messages that arrived while it was off. [docs/pipe.md](docs/pipe.md) lists each case under "What an attacker can cause", and the one gap still open.
 - **Three dependency advisories checked**: `SECURITY.md` now says why RUSTSEC-2026-0592 (url), RUSTSEC-2026-0459 (SQLite) and RUSTSEC-2026-0620 (curve25519-dalek) do not apply to Socketchat, and what each upgrade waits for.
 
 ## 0.6.2 - 2026-10-27

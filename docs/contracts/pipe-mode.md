@@ -151,6 +151,23 @@ At start: `ready`, the first sync, the catch-up of unread messages and files, th
 - **Secrets on stdout:** invite links are secrets. The program owns stdout and must not log it where others can read it.
 - **Input validation:** every line is parsed to a closed set of commands with typed fields; paths for `send_file` and `save` are used as given, so the program decides which files the pipe may touch. `send_file` sends a file as it is (`as_is_ok: true`): a photo Socketchat can clean still loses its location and device data, but a video, or a photo it cannot clean, keeps them, and the pipe does not ask first. The program owns that warning. `save` never makes a folder and never replaces an existing file.
 
+### What an attacker can cause
+
+Encryption keeps messages private, but a program can still be misled when a server or network fails. Anyone who controls a server in your profile, or the network between you and it, can cause those failures on purpose. The pipe answers each one so that a program does not act on a wrong belief.
+
+| Someone causes | What the pipe does |
+|---|---|
+| The connection drops after a message went out | Answers `outcome-unknown` and never sends that message again, so a cut connection cannot make it post twice. |
+| A server answers every request with an error | Tries that server once a second, and keeps serving rooms on other servers. |
+| A server drops packets instead of refusing | Only rooms on that server wait. At start, and for a command aimed at one of its rooms, the pipe can wait up to 10 seconds for that server's connect timeout. |
+| A room is renamed | Prints `renamed` with the old and new name, so a program never keeps posting under a name that now means something else. |
+| Two of your rooms share a name | Refuses commands that use that name with `no-such-group`, instead of choosing one. |
+| A very long line or invalid input | Answers `bad-json`, drops the line, and keeps running. A line over 2 MiB is discarded as it is read. |
+| A file name such as `../../.ssh/authorized_keys` | Saves the file inside the folder you named, under its last name part only. |
+| Messages sent while the pipe was not running | Prints them at start, before reading any command, and only then marks them read. |
+
+One gap is open (see Open items). Someone who can cut connections can still turn a send into `outcome-unknown`. The pipe cannot yet look up whether that message reached the room, so a program has to wait for a person or another member to check.
+
 ### When the other participant is an AI
 
 The pipe has no model in it. An AI agent that drives the pipe is one more person in the room, so its messages are ordinary messages. What changes when a participant is an agent:
@@ -230,7 +247,7 @@ The pipe has no model in it. An AI agent that drives the pipe is one more person
 
 ## 7. Open items
 
-- **Duplicate sends on retry:** no idempotency key. Settle by having programs not resend after a `failed` send without first checking the room (`log`), or by adding a client-chosen key to `send` later. Owner: plan 3 (the page must not auto-retry sends).
+- **Duplicate sends on retry, and `outcome-unknown` someone can cause:** `send` has no idempotency key, and the pipe cannot look up whether a message reached the room. Someone who can cut connections can turn any send into `outcome-unknown`; a program that resends may post twice. Settle with a `history` command or a client-chosen key on `send`. Owner: plan 3 (the page must not auto-retry sends).
 - **Connect-time `Net(Disconnected)` is classed as `outcome-unknown`:** a post that never went out can be answered "may or may not have been sent". Settle by telling connect errors from request errors in `post_outcome_unknown`; ledgered for later.
 - **`joined` depends on the joiner's app:** the name and the verified mark come from the joiner's profile, which their app sends on its first sync after being let in. A joiner whose app stays open (chat screen, pipe) sends it at once; one who ran `socketchat join` and closed it sends it on their next `sync`. Settle, if it matters, by having `join` wait for the add; core's call, not the pipe's.
 - **Marking read passes over notices:** `mark_seen_upto(seq)` marks every line up to the printed one. Since the catch-up prints every unread message and file at start, the only lines it passes over are room notices and this profile's own lines, which the pipe never prints. A notice-only change (a member renamed, a setting changed) reaches the program as its own event instead.

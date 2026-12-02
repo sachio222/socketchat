@@ -107,6 +107,23 @@ An `error` event has a `code` for the program and a `text` sentence for a person
 | `outcome-unknown` | The request went out and its answer never came, so the message, file, invite or removal may or may not have happened. For a message, `pipe` cannot tell: it never prints your own messages, so no later event shows it. Look at the room in the chat screen, or with `socketchat log` once `pipe` has exited, or ask someone in the room, before you send it again, because `send` has no guard against posting twice. Sending `invite` again is harmless. For a removal, `status` shows who is in the room. |
 | `failed` | Anything else. The `text` says what happened. |
 
+## What an attacker can cause
+
+Encryption keeps messages private, but a program can still be misled when a server or network fails. Anyone who controls a server in your profile, or the network between you and it, can cause those failures on purpose. The pipe answers each one so that a program does not act on a wrong belief.
+
+| Someone causes | What the pipe does |
+|---|---|
+| The connection drops after a message went out | Answers `outcome-unknown` and never sends that message again, so a cut connection cannot make it post twice. |
+| A server answers every request with an error | Tries that server once a second, and keeps serving rooms on other servers. |
+| A server drops packets instead of refusing | Only rooms on that server wait. At start, and for a command aimed at one of its rooms, the pipe can wait up to 10 seconds for that server's connect timeout. |
+| A room is renamed | Prints `renamed` with the old and new name, so a program never keeps posting under a name that now means something else. |
+| Two of your rooms share a name | Refuses commands that use that name with `no-such-group`, instead of choosing one. |
+| A very long line or invalid input | Answers `bad-json`, drops the line, and keeps running. A line over 2 MiB is discarded as it is read. |
+| A file name such as `../../.ssh/authorized_keys` | Saves the file inside the folder you named, under its last name part only. |
+| Messages sent while the pipe was not running | Prints them at start, before reading any command, and only then marks them read. |
+
+One gap is open. Someone who can cut connections can still turn a send into `outcome-unknown`. The pipe cannot yet look up whether that message reached the room, so a program has to wait for a person or another member to check.
+
 ## If the other participant is an AI
 
 `pipe` has no model in it. An AI agent that drives it is one more person in the room, and its messages are ordinary messages.
