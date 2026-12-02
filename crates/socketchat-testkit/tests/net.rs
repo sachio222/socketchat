@@ -195,3 +195,66 @@ async fn full_server_is_told_why() {
         "this server is full right now; try again in a few minutes"
     );
 }
+
+/// A large request on a slow uplink is given time to cross it: the server
+/// answers only once it has the whole request, which takes longer than the
+/// quiet limit here, and the connection is not cut off meanwhile.
+#[tokio::test]
+async fn a_large_request_on_a_slow_uplink_is_not_cut_off() {
+    use socketchat_proto::msg::GroupId;
+    let s = TestServer::start().await;
+    // 4 KiB every 50 ms: about 80 KB/s to the server.
+    let proxy = SlowProxy::start(s.addr(), 4096, 4096, std::time::Duration::from_millis(50)).await;
+    let c = Conn::connect("127.0.0.1", proxy.port, s.fpr())
+        .await
+        .unwrap();
+    // Only a signed-in connection may send large frames.
+    c.register_account(s.server_invite().token, &KeyPair::generate())
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let r = c
+        .request(Request::Post {
+            group: GroupId([0; 16]),
+            mls: vec![7; 300_000],
+            welcome: None,
+        })
+        .await;
+    let took = started.elapsed();
+    println!("the request took {took:?} and got {r:?}");
+    // In no room, the app is turned down, but it is answered.
+    assert!(
+        matches!(r, Ok(Response::Refused(_)) | Err(NetError::Server(_))),
+        "{r:?}"
+    );
+    assert!(
+        took > socketchat_core::net::QUIET,
+        "the request crossed faster than the quiet limit, so this proves nothing: {took:?}"
+    );
+    assert!(c.is_alive());
+}
+
+/// A server that takes a request and then sends nothing loses the
+/// connection after the quiet limit, not the 30 s a request may take: the
+/// request ends as a timeout and the connection counts as dropped.
+#[tokio::test]
+async fn a_silent_server_loses_the_connection_after_the_quiet_limit() {
+    let s = TestServer::start().await;
+    let quiet = socketchat_testkit::QuietProxy::start(s.addr()).await;
+    let mut c = Conn::connect("127.0.0.1", quiet.port, s.fpr())
+        .await
+        .unwrap();
+    quiet.go_quiet();
+    let started = std::time::Instant::now();
+    let r = c.request(Request::Challenge).await;
+    let took = started.elapsed();
+    println!("the request took {took:?} and got {r:?}");
+    assert!(matches!(r, Err(NetError::Timeout)), "{r:?}");
+    assert!(took >= socketchat_core::net::QUIET, "{took:?}");
+    assert!(took < socketchat_core::net::QUIET * 2, "{took:?}");
+    assert!(!c.is_alive());
+    assert!(
+        c.next_push().await.is_none(),
+        "pushes end with the connection"
+    );
+}

@@ -22,7 +22,7 @@ use crate::keys::{
     seal_voucher, sign_join_request, voucher_seal_key, Binding, GroupId, Key, KeyPair, Voucher,
     VoucherError,
 };
-use crate::net::{Conn, NetError};
+use crate::net::{Conn, Limits, NetError};
 use crate::provider::Provider;
 use crate::settings::{
     every, room_settings, settings_in, RoomSettings, WhoCanInvite, WhoCanSetTopic, MAX_SLOW_SECS,
@@ -696,6 +696,9 @@ pub struct Client {
     pushed: HashMap<GroupId, BTreeMap<u64, Vec<u8>>>,
     /// Why the last try to reach each server failed, until one works.
     last_error: HashMap<i64, String>,
+    /// How long connections and requests made in a sync or a command may
+    /// take: [`Limits::QUICK`] unless [`Client::set_patient`] says otherwise.
+    limits: Limits,
     /// When each server's current connection opened, on this client's
     /// clock.
     connected_at: HashMap<i64, u64>,
@@ -1058,6 +1061,7 @@ impl Client {
             commit_grace: HashSet::new(),
             pushed: HashMap::new(),
             last_error: HashMap::new(),
+            limits: Limits::QUICK,
             connected_at: HashMap::new(),
             held: VecDeque::new(),
             slow_until: HashMap::new(),
@@ -1272,14 +1276,51 @@ impl Client {
 
     // ---------- connections ----------
 
+    /// For a one-shot command (`true`): a connection made in a sync or a
+    /// command may take [`crate::net::OPEN_LIMIT`] to open, and a request
+    /// waits up to 30 s however quiet the server is, since nothing else
+    /// waits meanwhile. The chat screen and the pipe keep the default,
+    /// [`Limits::QUICK`], so a slow or silent server holds up the rooms on
+    /// the others for seconds at most.
+    pub fn set_patient(&mut self, patient: bool) {
+        self.limits = if patient {
+            Limits::PATIENT
+        } else {
+            Limits::QUICK
+        };
+        for c in self.conns.values_mut() {
+            c.set_limits(self.limits);
+        }
+    }
+
     /// Connects to a server if needed and signs in with every key this
     /// client uses there.
     async fn conn(&mut self, server_id: i64) -> Result<&mut Conn, CoreError> {
+        self.conn_within(server_id, self.limits.open).await
+    }
+
+    /// [`Client::conn`], with `open` for the whole opening if a new
+    /// connection is needed.
+    async fn conn_within(
+        &mut self,
+        server_id: i64,
+        open: std::time::Duration,
+    ) -> Result<&mut Conn, CoreError> {
         let alive = self.conns.get(&server_id).is_some_and(|c| c.is_alive());
         if !alive {
             let row = self.server_row(server_id)?;
-            let c =
-                Conn::connect_upto(&row.host, row.port, row.cert_fpr, self.protocol_cap()).await;
+            let limits = Limits {
+                open,
+                ..self.limits
+            };
+            let c = Conn::connect_with(
+                &row.host,
+                row.port,
+                row.cert_fpr,
+                self.protocol_cap(),
+                limits,
+            )
+            .await;
             self.take_conn(&row, c).await?;
         }
         Ok(self.conns.get_mut(&server_id).expect("inserted above"))
@@ -1348,14 +1389,21 @@ impl Client {
     /// client, so its caller can go on serving the other servers while a
     /// server that drops packets takes its full timeout. Hand what it gives
     /// to [`Client::adopt`]. `None` for a server this profile does not know.
+    /// Nothing waits on it, so its opening may take
+    /// [`crate::net::OPEN_LIMIT`]: a slow but honest network gets back in
+    /// this way after missing the shorter limit inside a sync.
     pub fn dial(
         &self,
         server_id: i64,
     ) -> Option<impl std::future::Future<Output = Dialed> + Send + 'static> {
         let row = self.server_row(server_id).ok()?;
         let cap = self.protocol_cap();
+        let limits = Limits {
+            open: crate::net::OPEN_LIMIT,
+            ..self.limits
+        };
         Some(async move {
-            let conn = Conn::connect_upto(&row.host, row.port, row.cert_fpr, cap).await;
+            let conn = Conn::connect_with(&row.host, row.port, row.cert_fpr, cap, limits).await;
             Dialed { server_id, conn }
         })
     }
@@ -1464,7 +1512,18 @@ impl Client {
         if repin {
             // The redeem uses a connection made under the link's certificate;
             // the old pin stays until it succeeds.
-            let c = Conn::connect(&link.host, link.port, link.cert_fpr).await?;
+            let limits = Limits {
+                open: crate::net::OPEN_LIMIT,
+                ..self.limits
+            };
+            let c = Conn::connect_with(
+                &link.host,
+                link.port,
+                link.cert_fpr,
+                self.protocol_cap(),
+                limits,
+            )
+            .await?;
             self.conns.insert(server_id, c);
         }
         let r = self.redeem(link, server_id, signer).await;
@@ -1495,7 +1554,9 @@ impl Client {
             .servers()?
             .iter()
             .any(|s| s.id == server_id && s.account.is_some());
-        let conn = self.conn(server_id).await?;
+        // A join waits on this one server, and the person asked for it, so
+        // its opening gets the long limit.
+        let conn = self.conn_within(server_id, crate::net::OPEN_LIMIT).await?;
         let (Some(_), Some(secret)) = (link.inviter_fpr, link.secret) else {
             let account = KeyPair::generate();
             conn.register_account(link.token, &account).await?;

@@ -1501,7 +1501,6 @@ fn first_before(
 /// for Demo still answers within 3 s. Today the pipe's sync waits out B's
 /// request timeout (30 s) before it prints anything or reads a command.
 #[test]
-#[ignore = "stall-fix: fails until per-server sync deadlines land"]
 fn pipe_keeps_rooms_and_commands_moving_while_a_connected_server_goes_silent() {
     const LIMIT: Duration = Duration::from_secs(3);
     let (_a, _home, ada, bo) = demo_room();

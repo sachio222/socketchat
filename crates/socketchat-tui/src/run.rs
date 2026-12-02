@@ -82,6 +82,7 @@ enum Pending {
 }
 
 mod dropped;
+mod redial;
 mod saving;
 
 struct Screen {
@@ -120,6 +121,10 @@ struct Screen {
     save_dir: saving::SaveDir,
     /// Where each file a click saved went, so a second click says so.
     saved: HashMap<socketchat_proto::msg::FileId, PathBuf>,
+    /// The tries to reach servers that are down, made apart from the loop.
+    redial: redial::Redial,
+    /// The first sync, which tries every server, is done.
+    synced: bool,
 }
 
 /// A program that puts text on the clipboard, shared with the thread that
@@ -329,7 +334,36 @@ impl Screen {
             update_check: None,
             save_dir: saving::SaveDir::system(),
             saved: HashMap::new(),
+            redial: redial::Redial::new(),
+            synced: false,
         }
+    }
+
+    /// Whether every server this screen uses is connected. Before the
+    /// first sync nothing has been tried, and the header says nothing.
+    fn online(&self) -> bool {
+        !self.synced || self.client.links().iter().all(|l| l.alive)
+    }
+
+    /// Starts a try, apart from the loop, for each server that is down.
+    fn redial(&mut self) {
+        if self.synced {
+            self.redial.retry(&self.client);
+        }
+    }
+
+    /// Takes a try to reach a server that was down. A server that answered
+    /// is synced at once, so what came while it was down shows now; one
+    /// that did not is tried again on the next turn.
+    async fn reached(&mut self, tried: socketchat_core::client::Dialed) {
+        if self.client.adopt(tried).await.is_ok() {
+            self.sync().await;
+        } else {
+            for ev in self.client.take_events() {
+                self.on_event(ev);
+            }
+        }
+        self.redial();
     }
 
     /// Starts the update check when one is due.
@@ -513,7 +547,7 @@ impl Screen {
             groups,
             lines,
             members,
-            connected: self.client.connected(),
+            connected: self.online(),
             server: self.app.selected.and_then(|g| self.client.room_server(g)),
             topic: self
                 .app
@@ -1631,12 +1665,17 @@ impl Screen {
         });
     }
 
+    /// Fetches what is new from every server, except one that is down
+    /// with a try under way to bring it back: that one never holds up the
+    /// rooms on the others.
     async fn sync(&mut self) {
-        let r = self.client.sync().await;
+        let skip = self.redial.skip(&self.client);
+        let r = self.client.sync_except(&skip).await;
+        self.synced = true;
         // A dropped connection is routine (the server closes idle ones):
-        // the header shows it, and this sync has already reconnected or
-        // will at the next one, so the note about it goes once it is back.
-        if self.offline_note && self.client.connected() {
+        // the header shows it, and a try apart from the loop reconnects,
+        // so the note about it goes once it is back.
+        if self.offline_note && self.online() {
             self.offline_note = false;
             if self
                 .app
@@ -1663,6 +1702,7 @@ impl Screen {
         for ev in self.client.take_events() {
             self.on_event(ev);
         }
+        self.redial();
     }
 
     /// On the way out: ended rooms that are read go from this computer.
@@ -2097,6 +2137,9 @@ async fn run_inner(client: Client) -> std::io::Result<()> {
             s.run_pending().await;
             continue;
         }
+        // A server that is down is tried again apart from the loop, so the
+        // rooms on the others and the keys typed meanwhile never wait on it.
+        s.redial();
         if first {
             first = false;
             s.sync().await;
@@ -2163,6 +2206,7 @@ async fn run_inner(client: Client) -> std::io::Result<()> {
                     None => std::future::pending().await,
                 }
             } => s.update_checked(done.ok().flatten()),
+            tried = s.redial.next() => s.reached(tried).await,
             _ = s.client.wait(IDLE_SYNC) => s.sync().await,
         }
         if s.quit {
@@ -2177,6 +2221,7 @@ mod tests {
     mod bursts;
     mod drops;
     mod saves;
+    mod stalls;
 
     use super::{clock_time, to_base64, Action, Screen};
     use crate::app::Modal;

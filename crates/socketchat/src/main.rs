@@ -883,6 +883,9 @@ async fn main_inner(cli: Cli) -> Result<(), Fail> {
                 .parse()
                 .map_err(|e| Fail(1, format!("That is not a Socketchat invite link: {e}.")))?;
             let mut c = open_or_create().await?;
+            // Nothing else waits while a one-shot command does: it keeps
+            // the long limits. The chat screen started below does not.
+            c.set_patient(true);
             let joined = if new_certificate {
                 let old = c.trusted_certificate(&link.host, link.port)?;
                 let joined = c.join_new_certificate(&link).await?;
@@ -914,6 +917,7 @@ async fn main_inner(cli: Cli) -> Result<(), Fail> {
                 }
             }
             if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+                c.set_patient(false);
                 socketchat_tui::run(c).await?;
             }
             Ok(())
@@ -930,6 +934,9 @@ async fn main_inner(cli: Cli) -> Result<(), Fail> {
             | Cmd::Status { .. }),
         ) => {
             let mut c = open().await?;
+            // Nothing else waits while a one-shot command does: a slow
+            // network gets the long limits.
+            c.set_patient(true);
             let check = c.start_update_check();
             let done = profile_command(&mut c, cmd).await;
             finish_update_check(&c, check, done.is_ok()).await;

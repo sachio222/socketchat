@@ -429,7 +429,6 @@ async fn ada_on_b_then_a(
 /// through one sync that ends within 3 s, while B stays silent. Today the
 /// sync waits out B's request timeout (30 s) first.
 #[tokio::test]
-#[ignore = "stall-fix: fails until per-server sync deadlines land"]
 async fn a_silent_server_does_not_hold_up_a_sync_of_the_others() {
     let (sa, sb) = (TestServer::start().await, TestServer::start().await);
     let quiet = socketchat_testkit::QuietProxy::start(sb.addr()).await;
@@ -463,7 +462,6 @@ async fn a_silent_server_does_not_hold_up_a_sync_of_the_others() {
 /// within 3 s. Today the sync waits for the whole reply first, 9 s for each
 /// byte after the first.
 #[tokio::test]
-#[ignore = "stall-fix: fails until per-server sync deadlines land"]
 async fn a_server_slow_to_say_hello_does_not_hold_up_a_sync_of_the_others() {
     let (sa, sb) = (TestServer::start().await, TestServer::start().await);
     let (mut a, mut b, room_a, _) = ada_on_b_then_a(&sa, &sb, sb.addr().port()).await;
@@ -496,4 +494,47 @@ async fn a_server_slow_to_say_hello_does_not_hold_up_a_sync_of_the_others() {
         texts_in(a.take_events(), room_a),
         ["news from the live server"]
     );
+}
+
+/// A slow but honest link is not cut off: a sync whose answers take longer
+/// than the quiet limit to arrive, with bytes coming all the way, ends
+/// with every text in and the connection still up.
+#[tokio::test]
+async fn a_slow_link_that_keeps_sending_is_not_cut_off() {
+    let s = TestServer::start().await;
+    // 2 KiB every 50 ms: about 40 KB/s from the server.
+    let slow = socketchat_testkit::TrickleProxy::start(
+        s.addr(),
+        2048,
+        std::time::Duration::from_millis(50),
+    )
+    .await;
+    let mut link = s.server_invite();
+    link.port = slow.port;
+    let mut a = TestClient::profile_only("Ada").await;
+    a.join(&link).await.unwrap();
+    let room = a.create_group("Long reads").await.unwrap();
+    let mut b = TestClient::new(&s, "Bo").await;
+    b.join(&a.invite(Some(room), false).await.unwrap().0)
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b]).await;
+    a.take_events();
+    let sent: Vec<String> = (0..8)
+        .map(|n| format!("{n}{}", "x".repeat(15_000)))
+        .collect();
+    for t in &sent {
+        b.send_text(room, t).await.unwrap();
+    }
+    let started = std::time::Instant::now();
+    let r = a.sync().await;
+    let took = started.elapsed();
+    println!("the sync took {took:?} and answered {r:?}");
+    r.unwrap();
+    assert!(
+        took > socketchat_core::net::QUIET,
+        "the answers came faster than the quiet limit, so this proves nothing: {took:?}"
+    );
+    assert!(a.links().iter().all(|l| l.alive), "{:?}", a.links());
+    assert_eq!(texts_in(a.take_events(), room), sent);
 }

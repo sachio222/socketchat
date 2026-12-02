@@ -454,6 +454,54 @@ impl SlowProxy {
     }
 }
 
+/// A TCP relay that passes the server's bytes to the client slowly, as a
+/// slow but honest link would: `chunk` bytes at a time, with `pause`
+/// between them, so a large reply arrives over seconds with bytes all the
+/// way. The client's bytes pass through at full speed.
+pub struct TrickleProxy {
+    pub port: u16,
+}
+
+impl TrickleProxy {
+    pub async fn start(
+        target: SocketAddr,
+        chunk: usize,
+        pause: std::time::Duration,
+    ) -> TrickleProxy {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) = tokio::net::TcpStream::connect(target).await else {
+                    continue;
+                };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut cr, &mut sw).await;
+                    let _ = sw.shutdown().await;
+                });
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; chunk];
+                    loop {
+                        let n = match sr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        if cw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(pause).await;
+                    }
+                    let _ = cw.shutdown().await;
+                });
+            }
+        });
+        TrickleProxy { port }
+    }
+}
+
 /// A TCP relay in front of a server that can go quiet. Until
 /// [`QuietProxy::go_quiet`] it passes bytes both ways. After it, it keeps
 /// every connection open and reads whatever either side sends, but passes

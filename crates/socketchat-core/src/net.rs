@@ -2,9 +2,9 @@
 //! fingerprint from the invite link, then requests and pushes.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -18,12 +18,75 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tokio_rustls::TlsConnector;
 
 use crate::keys::{KeyPair, CTX_AUTH};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest a whole opening may take (TCP, TLS and the protocol
+/// hello together) when nothing else waits on it: a connection made apart
+/// from the loop, a join, or a one-shot command.
+pub const OPEN_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest a whole opening may take inside a sync or a command of the
+/// chat screen or the pipe, where the rooms on every other server wait for
+/// it. A server that misses it is tried again apart from the loop, with
+/// [`OPEN_LIMIT`].
+pub const QUICK_OPEN: Duration = Duration::from_secs(2);
+
+/// How long a request waits with nothing at all arriving from the server
+/// before the connection counts as lost. Bytes of any reply or push reset
+/// it, so a large answer on a slow link still arrives.
+pub const QUIET: Duration = Duration::from_secs(2);
+
+/// The longest any one request waits for its answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The upload speed, in bytes a second, a request is given time for before
+/// the quiet wait starts: 128 kbit/s. A request of a few hundred bytes adds
+/// nothing worth counting; a 1 MiB message adds 64 s.
+const SLOW_UPLINK: u64 = 16 * 1024;
+
+/// How long a connection may take to open, and how long a request may
+/// wait in silence, before the connection counts as lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The whole opening: TCP, TLS and the protocol hello, together.
+    pub open: Duration,
+    /// How long a request waits with nothing arriving from the server
+    /// before the connection is dropped. `None` waits up to 30 s and keeps
+    /// the connection, as file transfers always do.
+    pub quiet: Option<Duration>,
+}
+
+impl Limits {
+    /// For a program that serves several servers at once: the chat screen
+    /// and the pipe. One server's silence costs the others at most
+    /// [`QUIET`] or [`QUICK_OPEN`].
+    pub const QUICK: Limits = Limits {
+        open: QUICK_OPEN,
+        quiet: Some(QUIET),
+    };
+
+    /// For a one-shot command, which serves nothing else while it waits.
+    pub const PATIENT: Limits = Limits {
+        open: OPEN_LIMIT,
+        quiet: None,
+    };
+}
+
+/// File uploads and downloads keep the long wait: a chunk is up to 1 MiB
+/// and the server may take a while to store or find it.
+fn file_transfer(body: &Request) -> bool {
+    matches!(
+        body,
+        Request::FileBegin { .. }
+            | Request::FileChunk { .. }
+            | Request::FileEnd { .. }
+            | Request::FileGet { .. }
+            | Request::FileDone { .. }
+    )
+}
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -140,10 +203,62 @@ impl ServerCertVerifier for Pinned {
 
 type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Response>>>>;
 
+/// When bytes last arrived on a connection.
+struct Heard {
+    born: Instant,
+    /// Milliseconds after `born`.
+    ms: AtomicU64,
+}
+
+impl Heard {
+    fn new() -> Heard {
+        Heard {
+            born: Instant::now(),
+            ms: AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) {
+        let ms = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.ms.fetch_max(ms, Ordering::SeqCst);
+    }
+
+    fn last(&self) -> Instant {
+        self.born + Duration::from_millis(self.ms.load(Ordering::SeqCst))
+    }
+}
+
 struct Link {
-    out: mpsc::UnboundedSender<ClientFrame>,
+    out: mpsc::UnboundedSender<Vec<u8>>,
     pending: Pending,
     alive: Arc<AtomicBool>,
+    heard: Arc<Heard>,
+    reader: AbortHandle,
+    writer: AbortHandle,
+}
+
+impl Link {
+    /// Gives the connection up: every request waiting on it ends as
+    /// `Disconnected`, pushes end, and its tasks stop, so a server that
+    /// keeps the socket open and silent holds nothing of this app's.
+    fn lose(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.pending.lock().unwrap().clear();
+        self.reader.abort();
+        self.writer.abort();
+    }
+}
+
+impl Drop for Link {
+    /// A live connection closes politely: the writer sends what is queued
+    /// and shuts its half. The reader stops either way, since a silent
+    /// server may never close its half.
+    fn drop(&mut self) {
+        self.reader.abort();
+        if !self.alive.load(Ordering::SeqCst) {
+            self.writer.abort();
+        }
+    }
 }
 
 /// One connection to one server.
@@ -159,17 +274,18 @@ pub struct Conn {
     pushes: mpsc::UnboundedReceiver<Push>,
     next_id: AtomicU32,
     keys: Mutex<Vec<KeyPair>>,
+    limits: Limits,
 }
 
+/// Opens a connection and says hello. The caller bounds the whole of it.
 async fn open(
     host: &str,
     port: u16,
     fpr: [u8; 32],
     version: u16,
 ) -> Result<(Link, mpsc::UnboundedReceiver<Push>, u16), NetError> {
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+    let tcp = TcpStream::connect((host, port))
         .await
-        .map_err(|_| NetError::Timeout)?
         .map_err(|e| NetError::Io(io_reason(&e)))?;
     let _ = tcp.set_nodelay(true);
     let seen = Arc::new(Mutex::new(None));
@@ -185,15 +301,9 @@ async fn open(
     }))
     .with_no_client_auth();
     let name = ServerName::try_from("socketchat").expect("static name");
-    let tls = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TlsConnector::from(Arc::new(cfg)).connect(name, tcp),
-    )
-    .await
-    {
-        Err(_) => return Err(NetError::Timeout),
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
+    let tls = match TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await {
+        Ok(s) => s,
+        Err(e) => {
             return Err(match *seen.lock().unwrap() {
                 Some(got) if got != fpr => NetError::CertMismatch { expected: fpr, got },
                 _ => NetError::Tls(e.to_string()),
@@ -216,9 +326,9 @@ async fn open(
         {
             break from_body::<ServerFrame>(&b).map_err(|e| NetError::Unexpected(e.to_string()))?;
         }
-        let n = tokio::time::timeout(CONNECT_TIMEOUT, rd.read(&mut buf))
+        let n = rd
+            .read(&mut buf)
             .await
-            .map_err(|_| NetError::Timeout)?
             .map_err(|e| NetError::Io(io_reason(&e)))?;
         if n == 0 {
             return Err(NetError::Disconnected);
@@ -237,14 +347,15 @@ async fn open(
         other => return Err(NetError::Unexpected(format!("{other:?}"))),
     };
 
-    let (out, out_rx) = mpsc::unbounded_channel::<ClientFrame>();
-    tokio::spawn(write_frames(out_rx, wr));
+    let (out, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = tokio::spawn(write_frames(out_rx, wr)).abort_handle();
 
     let pending: Pending = Default::default();
     let alive = Arc::new(AtomicBool::new(true));
+    let heard = Arc::new(Heard::new());
     let (push_tx, push_rx) = mpsc::unbounded_channel();
-    let (p2, a2) = (pending.clone(), alive.clone());
-    tokio::spawn(async move {
+    let (p2, a2, h2) = (pending.clone(), alive.clone(), heard.clone());
+    let reader = tokio::spawn(async move {
         'read: loop {
             loop {
                 match dec.next_frame() {
@@ -265,19 +376,26 @@ async fn open(
             }
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => dec.push(&buf[..n]),
+                Ok(n) => {
+                    h2.now();
+                    dec.push(&buf[..n]);
+                }
             }
         }
         a2.store(false, Ordering::SeqCst);
         p2.lock().unwrap().clear();
         drop(push_tx);
-    });
+    })
+    .abort_handle();
 
     Ok((
         Link {
             out,
             pending,
             alive,
+            heard,
+            reader,
+            writer,
         },
         push_rx,
         agreed,
@@ -285,19 +403,27 @@ async fn open(
 }
 
 /// Opens a connection at `max`; when the server only speaks an older
-/// version this app also knows, opens once more at that version.
+/// version this app also knows, opens once more at that version. All of
+/// it, both tries included, ends within `limit`: a server that answers a
+/// byte at a time cannot stretch it.
 async fn open_upto(
     host: &str,
     port: u16,
     fpr: [u8; 32],
     max: u16,
+    limit: Duration,
 ) -> Result<(Link, mpsc::UnboundedReceiver<Push>, u16), NetError> {
-    match open(host, port, fpr, max).await {
-        Err(NetError::Version(server)) if (MIN_PROTOCOL_VERSION..max).contains(&server) => {
-            open(host, port, fpr, server).await
+    let tries = async {
+        match open(host, port, fpr, max).await {
+            Err(NetError::Version(server)) if (MIN_PROTOCOL_VERSION..max).contains(&server) => {
+                open(host, port, fpr, server).await
+            }
+            other => other,
         }
-        other => other,
-    }
+    };
+    tokio::time::timeout(limit, tries)
+        .await
+        .map_err(|_| NetError::Timeout)?
 }
 
 /// Writes one encoded frame and flushes it. When the socket is full, a TLS
@@ -309,13 +435,9 @@ async fn write_frame<W: AsyncWrite + Unpin>(wr: &mut W, bytes: &[u8]) -> std::io
     wr.flush().await
 }
 
-/// Writes frames from the queue until it closes or a write fails.
-async fn write_frames<W: AsyncWrite + Unpin>(
-    mut rx: mpsc::UnboundedReceiver<ClientFrame>,
-    mut wr: W,
-) {
-    while let Some(f) = rx.recv().await {
-        let Ok(bytes) = to_frame(&f) else { break };
+/// Writes encoded frames from the queue until it closes or a write fails.
+async fn write_frames<W: AsyncWrite + Unpin>(mut rx: mpsc::UnboundedReceiver<Vec<u8>>, mut wr: W) {
+    while let Some(bytes) = rx.recv().await {
         if write_frame(&mut wr, &bytes).await.is_err() {
             break;
         }
@@ -324,18 +446,31 @@ async fn write_frames<W: AsyncWrite + Unpin>(
 }
 
 impl Conn {
+    /// Connects with [`Limits::QUICK`].
     pub async fn connect(host: &str, port: u16, fpr: [u8; 32]) -> Result<Conn, NetError> {
         Self::connect_upto(host, port, fpr, PROTOCOL_VERSION).await
     }
 
-    /// Connects offering protocol versions up to `max`.
+    /// Connects offering protocol versions up to `max`, with
+    /// [`Limits::QUICK`].
     pub async fn connect_upto(
         host: &str,
         port: u16,
         fpr: [u8; 32],
         max: u16,
     ) -> Result<Conn, NetError> {
-        let (link, pushes, protocol) = open_upto(host, port, fpr, max).await?;
+        Self::connect_with(host, port, fpr, max, Limits::QUICK).await
+    }
+
+    /// Connects offering protocol versions up to `max`, within `limits`.
+    pub async fn connect_with(
+        host: &str,
+        port: u16,
+        fpr: [u8; 32],
+        max: u16,
+        limits: Limits,
+    ) -> Result<Conn, NetError> {
+        let (link, pushes, protocol) = open_upto(host, port, fpr, max, limits.open).await?;
         Ok(Conn {
             host: host.to_string(),
             port,
@@ -346,7 +481,19 @@ impl Conn {
             pushes,
             next_id: AtomicU32::new(1),
             keys: Mutex::new(vec![]),
+            limits,
         })
+    }
+
+    /// The limits this connection keeps to.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Changes how long this connection's requests wait in silence. The
+    /// opening limit is used by [`Conn::reconnect`].
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
     }
 
     /// The protocol version agreed with the server.
@@ -369,28 +516,61 @@ impl Conn {
                 server: self.protocol,
             });
         }
+        let quiet = self.limits.quiet.filter(|_| !file_transfer(&body));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
+        // Encoded here, so a request too large to encode is refused before
+        // anything goes out, and its size sets its wait.
+        let frame = to_frame(&ClientFrame::Req { id, body })
+            .map_err(|e| NetError::Unexpected(e.to_string()))?;
+        let size = frame.len() as u64;
+        let (tx, mut rx) = oneshot::channel();
         self.link.pending.lock().unwrap().insert(id, tx);
-        if self.link.out.send(ClientFrame::Req { id, body }).is_err() {
+        let sent = Instant::now();
+        if self.link.out.send(frame).is_err() {
             self.link.pending.lock().unwrap().remove(&id);
             return Err(NetError::Disconnected);
         }
-        match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
-            Err(_) => {
+        let answer = match quiet {
+            None => tokio::time::timeout(REQUEST_TIMEOUT, rx).await.ok(),
+            Some(quiet) => {
+                // The server has the request once it could have crossed a
+                // slow uplink; from then on, any byte from it shows the
+                // connection is alive.
+                let arrived = sent + Duration::from_millis(size * 1000 / SLOW_UPLINK);
+                let cap = sent + REQUEST_TIMEOUT.max(arrived - sent + quiet);
+                loop {
+                    let due = (self.link.heard.last().max(arrived) + quiet).min(cap);
+                    match tokio::time::timeout_at(due.into(), &mut rx).await {
+                        Ok(r) => break Some(r),
+                        Err(_) => {
+                            let now = Instant::now();
+                            if now < cap && self.link.heard.last().max(arrived) + quiet > now {
+                                continue;
+                            }
+                            // Silent too long: the connection is lost, for
+                            // every request on it and for the next sync.
+                            self.link.lose();
+                            break None;
+                        }
+                    }
+                }
+            }
+        };
+        match answer {
+            None => {
                 self.link.pending.lock().unwrap().remove(&id);
                 Err(NetError::Timeout)
             }
-            Ok(Err(_)) => Err(NetError::Disconnected),
+            Some(Err(_)) => Err(NetError::Disconnected),
             // The server's own words reach people's screens: no escape codes.
-            Ok(Ok(Response::Error(e))) => Err(NetError::Server(crate::sanitize::clean_text(&e))),
-            Ok(Ok(Response::Refused(why))) => {
+            Some(Ok(Response::Error(e))) => Err(NetError::Server(crate::sanitize::clean_text(&e))),
+            Some(Ok(Response::Refused(why))) => {
                 Ok(Response::Refused(crate::sanitize::clean_text(&why)))
             }
-            Ok(Ok(Response::SlowDown { retry_after_ms })) => {
+            Some(Ok(Response::SlowDown { retry_after_ms })) => {
                 Err(NetError::SlowDown { retry_after_ms })
             }
-            Ok(Ok(r)) => Ok(r),
+            Some(Ok(r)) => Ok(r),
         }
     }
 
@@ -508,7 +688,8 @@ impl Conn {
     /// Opens a fresh connection to the same server and signs in again with
     /// every key used before.
     pub async fn reconnect(&mut self) -> Result<(), NetError> {
-        let (link, pushes, protocol) = open_upto(&self.host, self.port, self.fpr, self.max).await?;
+        let (link, pushes, protocol) =
+            open_upto(&self.host, self.port, self.fpr, self.max, self.limits.open).await?;
         self.protocol = protocol;
         self.link = link;
         self.pushes = pushes;
@@ -536,7 +717,7 @@ mod tests {
             body: Request::Challenge,
         };
         let bytes = to_frame(&f).unwrap();
-        tx.send(f).unwrap();
+        tx.send(bytes.clone()).unwrap();
         let mut got = vec![0u8; bytes.len()];
         tokio::time::timeout(Duration::from_secs(2), far.read_exact(&mut got))
             .await
