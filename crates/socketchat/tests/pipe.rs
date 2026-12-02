@@ -1379,6 +1379,178 @@ fn pipe_upload_whose_answer_is_lost_is_outcome_unknown() {
     assert!(!out(&o).contains("cut.bin"), "{}", out(&o));
 }
 
+/// A relay in front of a server that can go quiet. Until `go_quiet` it
+/// passes bytes both ways. After it, it keeps every connection open and
+/// reads whatever either side sends, but passes nothing on and closes
+/// nothing, as a server that took the connection and then stopped
+/// answering would. Connections made after that are taken and never
+/// answered.
+struct QuietRelay {
+    port: u16,
+    quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    swallowed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl QuietRelay {
+    fn start(target: u16) -> QuietRelay {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let quiet = Arc::new(AtomicBool::new(false));
+        let swallowed = Arc::new(AtomicUsize::new(0));
+        let (q, sw) = (quiet.clone(), swallowed.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                if q.load(SeqCst) {
+                    let (q, sw) = (q.clone(), sw.clone());
+                    std::thread::spawn(move || pass_until_quiet(client, None, &q, Some(&sw)));
+                    continue;
+                }
+                let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else {
+                    continue;
+                };
+                let (from_server, to_client) =
+                    (server.try_clone().unwrap(), client.try_clone().unwrap());
+                let q2 = q.clone();
+                std::thread::spawn(move || {
+                    pass_until_quiet(from_server, Some(to_client), &q2, None)
+                });
+                let (q, sw) = (q.clone(), sw.clone());
+                std::thread::spawn(move || pass_until_quiet(client, Some(server), &q, Some(&sw)));
+            }
+        });
+        QuietRelay {
+            port,
+            quiet,
+            swallowed,
+        }
+    }
+
+    /// From now on nothing passes either way, and no connection closes.
+    fn go_quiet(&self) {
+        self.quiet.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Bytes clients sent toward the server after `go_quiet`, which the
+    /// relay kept from it.
+    fn swallowed(&self) -> usize {
+        self.swallowed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Copies `from` to `to` until `quiet`, then reads and drops, counting what
+/// it dropped in `swallowed`. Once quiet it never ends the other side: the
+/// socket stays open while the other direction's copy holds it.
+fn pass_until_quiet(
+    mut from: std::net::TcpStream,
+    mut to: Option<std::net::TcpStream>,
+    quiet: &std::sync::atomic::AtomicBool,
+    swallowed: Option<&std::sync::atomic::AtomicUsize>,
+) {
+    use std::io::Read;
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut buf) {
+        if quiet.load(SeqCst) {
+            if let Some(s) = swallowed {
+                s.fetch_add(n, SeqCst);
+            }
+            continue;
+        }
+        let Some(t) = to.as_mut() else { break };
+        if t.write_all(&buf[..n]).is_err() {
+            break;
+        }
+    }
+    if !quiet.load(SeqCst) {
+        if let Some(t) = to {
+            let _ = t.shutdown(std::net::Shutdown::Write);
+        }
+    }
+}
+
+/// The first event `wanted` picks among what `p` prints before `end`, with
+/// when it came; the events passed over are added to `seen`.
+fn first_before(
+    p: &mut PipeProc,
+    end: Instant,
+    seen: &mut Vec<serde_json::Value>,
+    wanted: impl Fn(&serde_json::Value) -> bool,
+) -> Option<(serde_json::Value, Instant)> {
+    loop {
+        let line = p
+            .lines
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .ok()?;
+        let v: serde_json::Value = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line:?}"));
+        if wanted(&v) {
+            return Some((v, Instant::now()));
+        }
+        seen.push(v);
+    }
+}
+
+/// Ada's pipe is in Demo on server A and in Solo, a room of her own on
+/// server B, which she reaches through a relay. Once the pipe has synced
+/// both, B goes silent: its connection stays open and nothing comes back.
+/// Bo's text in Demo still prints within 3 s of his send, and a `status`
+/// for Demo still answers within 3 s. Today the pipe's sync waits out B's
+/// request timeout (30 s) before it prints anything or reads a command.
+#[test]
+#[ignore = "stall-fix: fails until per-server sync deadlines land"]
+fn pipe_keeps_rooms_and_commands_moving_while_a_connected_server_goes_silent() {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let (_a, _home, ada, bo) = demo_room();
+    let b = server();
+    let link = server_invite(&b);
+    let target = port_of(&link);
+    let relay = QuietRelay::start(target);
+    let through = link.replace(&format!(":{target}/"), &format!(":{}/", relay.port));
+    let o = run(&ada, &["join", &through]);
+    assert!(o.status.success(), "{}", out(&o));
+    // New rooms go on the server joined last: B.
+    let o = run(&ada, &["new", "Solo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let mut p = PipeProc::start(&ada);
+    p.wait_for("ready", SECS);
+    // Commands are read after the first sync, which reaches both servers.
+    p.send(r#"{"op":"status","group":"Solo"}"#);
+    p.wait_for("status", SECS);
+    relay.go_quiet();
+    let o = run(&bo, &["send", "--group", "Demo", "while B is silent"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let sent = Instant::now();
+    let mut seen = Vec::new();
+    let message = first_before(&mut p, sent + LIMIT, &mut seen, |e| e["ev"] == "message");
+    p.send(r#"{"op":"status","id":"s","group":"Demo"}"#);
+    let asked = Instant::now();
+    let status = first_before(&mut p, asked + LIMIT, &mut seen, |e| {
+        e["ev"] == "status" && e["id"] == "s"
+    });
+    println!(
+        "message: {:?} after Bo's send returned; status: {:?} after it was asked \
+         (limit {LIMIT:?} each); B was sent {} bytes it never answered; other events: {seen:?}",
+        message.as_ref().map(|(_, at)| *at - sent),
+        status.as_ref().map(|(_, at)| *at - asked),
+        relay.swallowed()
+    );
+    let (m, _) = message.unwrap_or_else(|| {
+        panic!("Bo's message did not print within {LIMIT:?} while server B was silent")
+    });
+    assert_eq!(m["group"], "Demo", "{m}");
+    assert_eq!(m["from"], "bo", "{m}");
+    assert_eq!(m["text"], "while B is silent", "{m}");
+    let (st, _) = status.unwrap_or_else(|| {
+        panic!("the status for Demo did not answer within {LIMIT:?} while server B was silent")
+    });
+    assert_eq!(st["group"], "Demo", "{st}");
+    assert!(relay.swallowed() > 0, "the pipe never asked B anything");
+}
+
 /// The ended rooms a profile still holds, with how many lines each keeps,
 /// read from its store directly: opening it as a client would delete the
 /// read ones first.

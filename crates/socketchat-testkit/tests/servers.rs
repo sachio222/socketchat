@@ -378,3 +378,122 @@ async fn a_dead_server_is_skipped_then_dialled_and_adopted() {
         server_text("127.0.0.1", s1.addr().port())
     );
 }
+
+/// The texts of the `Message` events for room `g` among `events`.
+fn texts_in(events: Vec<Event>, g: socketchat_proto::msg::GroupId) -> Vec<String> {
+    events
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Message { group, line } if group == g => Some(line.text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How long one sync may take when another server is silent or slow.
+const SYNC_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ada is on server B first (lower id, so a sync takes it first) and then
+/// on server A. She has a room on each; Bo is with her in the room on A.
+/// She reaches B through `b_port`.
+async fn ada_on_b_then_a(
+    sa: &TestServer,
+    sb: &TestServer,
+    b_port: u16,
+) -> (
+    TestClient,
+    TestClient,
+    socketchat_proto::msg::GroupId,
+    socketchat_proto::msg::GroupId,
+) {
+    let mut link = sb.server_invite();
+    link.port = b_port;
+    let mut a = TestClient::profile_only("Ada").await;
+    a.join(&link).await.unwrap();
+    a.join(&sa.server_invite()).await.unwrap();
+    let (on_b, on_a) = (nth(&a, 1), nth(&a, 2));
+    assert!(on_b < on_a, "a sync goes through servers in id order");
+    let room_b = a.create_group_at(on_b, "Quiet room").await.unwrap();
+    let room_a = a.create_group_at(on_a, "Book club").await.unwrap();
+    let mut b = TestClient::new(sa, "Bo").await;
+    b.join(&a.invite(Some(room_a), false).await.unwrap().0)
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b]).await;
+    a.take_events();
+    (a, b, room_a, room_b)
+}
+
+/// A server that took the connection and then answers nothing does not
+/// hold up the other servers' rooms: Bo's text in the room on A comes in
+/// through one sync that ends within 3 s, while B stays silent. Today the
+/// sync waits out B's request timeout (30 s) first.
+#[tokio::test]
+#[ignore = "stall-fix: fails until per-server sync deadlines land"]
+async fn a_silent_server_does_not_hold_up_a_sync_of_the_others() {
+    let (sa, sb) = (TestServer::start().await, TestServer::start().await);
+    let quiet = socketchat_testkit::QuietProxy::start(sb.addr()).await;
+    let (mut a, mut b, room_a, _) = ada_on_b_then_a(&sa, &sb, quiet.port).await;
+    assert!(a.links().iter().all(|l| l.alive), "{:?}", a.links());
+    quiet.go_quiet();
+    b.send_text(room_a, "news from the live server")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(SYNC_LIMIT, a.sync()).await;
+    let took = started.elapsed();
+    println!(
+        "sync took {took:?} (limit {SYNC_LIMIT:?}); B was sent {} bytes it never answered",
+        quiet.swallowed()
+    );
+    let Ok(r) = r else {
+        panic!("one sync took longer than {SYNC_LIMIT:?} while server B was silent");
+    };
+    println!("the sync answered {r:?}");
+    assert!(quiet.swallowed() > 0, "the sync never asked B anything");
+    assert_eq!(
+        texts_in(a.take_events(), room_a),
+        ["news from the live server"]
+    );
+}
+
+/// A server that sends its handshake reply one byte every 9 s, just inside
+/// the client's 10 s wait for each read, does not hold up the other
+/// servers' rooms either: Bo's text comes in through one sync that ends
+/// within 3 s. Today the sync waits for the whole reply first, 9 s for each
+/// byte after the first.
+#[tokio::test]
+#[ignore = "stall-fix: fails until per-server sync deadlines land"]
+async fn a_server_slow_to_say_hello_does_not_hold_up_a_sync_of_the_others() {
+    let (sa, sb) = (TestServer::start().await, TestServer::start().await);
+    let (mut a, mut b, room_a, _) = ada_on_b_then_a(&sa, &sb, sb.addr().port()).await;
+    let slow = sb
+        .replace_with_slow_hello(std::time::Duration::from_secs(9))
+        .await;
+    let on_b = nth(&a, 1);
+    socketchat_testkit::until("Ada to see B's connection end", || {
+        std::future::ready(a.links().iter().any(|l| l.id == on_b && !l.alive))
+    })
+    .await;
+    b.send_text(room_a, "news from the live server")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(SYNC_LIMIT, a.sync()).await;
+    let took = started.elapsed();
+    println!(
+        "sync took {took:?} (limit {SYNC_LIMIT:?}); B's HelloOk is {} bytes, so the whole reply takes {} s; Hellos B got: {}",
+        slow.frame_len,
+        9 * (slow.frame_len - 1),
+        slow.hellos()
+    );
+    let Ok(r) = r else {
+        panic!("one sync took longer than {SYNC_LIMIT:?} while server B sent its hello slowly");
+    };
+    println!("the sync answered {r:?}");
+    assert!(slow.hellos() > 0, "the sync never tried B");
+    assert_eq!(
+        texts_in(a.take_events(), room_a),
+        ["news from the live server"]
+    );
+}

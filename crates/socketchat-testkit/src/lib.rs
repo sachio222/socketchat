@@ -454,6 +454,171 @@ impl SlowProxy {
     }
 }
 
+/// A TCP relay in front of a server that can go quiet. Until
+/// [`QuietProxy::go_quiet`] it passes bytes both ways. After it, it keeps
+/// every connection open and reads whatever either side sends, but passes
+/// nothing on and closes nothing, as a server that took the connection and
+/// then stopped answering would. Connections made after that are taken and
+/// never answered.
+pub struct QuietProxy {
+    pub port: u16,
+    quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    swallowed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl QuietProxy {
+    pub async fn start(target: SocketAddr) -> QuietProxy {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let quiet = Arc::new(AtomicBool::new(false));
+        let swallowed = Arc::new(AtomicUsize::new(0));
+        let (q, sw) = (quiet.clone(), swallowed.clone());
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                if q.load(SeqCst) {
+                    let sw = sw.clone();
+                    tokio::spawn(async move {
+                        let mut client = client;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        while let Ok(n @ 1..) = client.read(&mut buf).await {
+                            sw.fetch_add(n, SeqCst);
+                        }
+                    });
+                    continue;
+                }
+                let Ok(server) = tokio::net::TcpStream::connect(target).await else {
+                    continue;
+                };
+                let (cr, cw) = client.into_split();
+                let (sr, sw_half) = server.into_split();
+                tokio::spawn(pass_until_quiet(cr, sw_half, q.clone(), Some(sw.clone())));
+                tokio::spawn(pass_until_quiet(sr, cw, q.clone(), None));
+            }
+        });
+        QuietProxy {
+            port,
+            quiet,
+            swallowed,
+        }
+    }
+
+    /// From now on nothing passes either way, and no connection closes.
+    pub fn go_quiet(&self) {
+        self.quiet.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Bytes clients sent toward the server after `go_quiet`, which the
+    /// relay kept from it.
+    pub fn swallowed(&self) -> usize {
+        self.swallowed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Copies `from` to `to` until `quiet`, then reads and drops. When `from`
+/// ends after `quiet`, `to` stays open: a silent server closes nothing.
+async fn pass_until_quiet(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    swallowed: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut buf).await {
+        if quiet.load(SeqCst) {
+            if let Some(s) = &swallowed {
+                s.fetch_add(n, SeqCst);
+            }
+            continue;
+        }
+        if to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+    if quiet.load(SeqCst) {
+        // Dropping a write half would send the other side an end.
+        let _keep = to;
+        std::future::pending::<()>().await;
+    }
+}
+
+/// A listener in a server's place, on its port and with its certificate,
+/// that sends its handshake reply slowly. It completes TLS, reads the
+/// client's `Hello`, and then sends `HelloOk` one byte at a time, each in a
+/// TLS record of its own, with `pause` between bytes.
+pub struct SlowHello {
+    /// The bytes of the `HelloOk` frame it sends, one per `pause`.
+    pub frame_len: usize,
+    hellos: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SlowHello {
+    /// Connections whose `Hello` reached the listener.
+    pub fn hellos(&self) -> usize {
+        self.hellos.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl TestServer {
+    /// Stops the server and puts a [`SlowHello`] on its port, with its
+    /// certificate, so clients that knew it connect and pin as before.
+    pub async fn replace_with_slow_hello(&self, pause: std::time::Duration) -> SlowHello {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        self.shut_down().await;
+        let acceptor = socketchat_server::tls::acceptor(self.dir.path()).expect("acceptor");
+        let frame = socketchat_proto::msg::to_frame(&socketchat_proto::msg::ServerFrame::HelloOk {
+            version: socketchat_proto::PROTOCOL_VERSION,
+        })
+        .expect("frame");
+        let frame_len = frame.len();
+        let mut listener = None;
+        for _ in 0..50 {
+            match tokio::net::TcpListener::bind(self.addr()).await {
+                Ok(l) => {
+                    listener = Some(l);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+        let listener = listener.expect("the server's port did not come free");
+        let hellos = Arc::new(AtomicUsize::new(0));
+        let seen = hellos.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, frame, seen) = (acceptor.clone(), frame.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 64];
+                    if !matches!(tls.read(&mut buf).await, Ok(1..)) {
+                        return;
+                    }
+                    seen.fetch_add(1, SeqCst);
+                    for (i, b) in frame.iter().enumerate() {
+                        if i > 0 {
+                            tokio::time::sleep(pause).await;
+                        }
+                        if tls.write_all(&[*b]).await.is_err() || tls.flush().await.is_err() {
+                            return;
+                        }
+                    }
+                    // Then nothing more, with the connection kept open.
+                    while let Ok(1..) = tls.read(&mut buf).await {}
+                });
+            }
+        });
+        SlowHello { frame_len, hellos }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::passphrase;
