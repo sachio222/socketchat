@@ -2,6 +2,12 @@
 
 Each release of socketchat has a section here. Version numbers follow [Semantic Versioning](https://semver.org): the first number changes when something stops working the old way, the second for new features, the third for fixes.
 
+## Unreleased
+
+### Security
+
+- **A slow or silent server no longer holds up rooms on your other servers**: in `socketchat pipe` and the chat screen, a server that sends nothing for 2 seconds while Socketchat waits for its answer, or takes more than 2 seconds to open a connection, now holds up your other rooms for those 2 seconds once. Before, it held up every room and command for 30 seconds or more each time. Socketchat then counts that server as offline (`disconnected` in `pipe`, "offline" in the chat screen's header) and tries it again every second without making anything else wait, as `pipe` already did for a server that refused connections. On a slow network that keeps working, answers still arrive: any byte from the server starts the 2 seconds again, and a large message gets time to upload first. One-shot commands such as `socketchat send` keep the longer limits, 10 seconds to connect and 30 seconds for each answer, because nothing else waits on them. A server that keeps answering, but slowly, can still hold up every room: one that sends a few bytes at a time for up to 30 seconds for each answer, and one that answers each request just inside 2 seconds for up to 2 seconds per request. [docs/pipe.md](docs/pipe.md) lists both under "What an attacker can cause".
+
 ## 0.7.0 - 2026-12-01
 
 This release adds `socketchat pipe`, for programs such as a web page or an AI agent that want to stay connected to Socketchat, and makes a held message say what happened to it.
