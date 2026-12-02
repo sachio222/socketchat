@@ -1207,6 +1207,19 @@ impl App {
         }
     }
 
+    /// Keeps `line` with room `g`'s earlier lines, so Up in that room
+    /// brings it back, as for a line sent there. A line the same as the
+    /// newest one kept is kept once.
+    pub fn keep_for_up(&mut self, g: GroupId, line: &str) {
+        let lines = self.earlier.entry(g).or_default();
+        if lines.last().map(String::as_str) != Some(line) {
+            lines.push(line.to_string());
+            if lines.len() > EARLIER_LINES {
+                lines.remove(0);
+            }
+        }
+    }
+
     /// Up (`back`) or Down in the message box: the open room's earlier
     /// lines, and after the newest, what the box held before.
     fn recall_step(&mut self, back: bool) {

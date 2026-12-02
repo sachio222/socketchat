@@ -57,9 +57,9 @@ const NEW_NOT_SENT_AFTER: &str = "Your new message was not sent, because the con
 /// Said when a held text was not sent because the room's members changed.
 const NOT_SENT: &str = "Not sent, because the people in this room changed while it waited. Send it again if you still want to.";
 
-/// The same, when words are already in the box: the held text goes on the
-/// line after them.
-const NOT_SENT_AFTER: &str = "Not sent, because the people in this room changed while it waited. It is back in the message box, on the line after the words already there.";
+/// The same, when words are already in the box: the held text, which is
+/// older, goes above them.
+const NOT_SENT_ABOVE: &str = "Not sent, because the people in this room changed while it waited. It is back in the message box, above the words already there.";
 
 /// Said after the error when a text that was not sent goes back in the box
 /// after words already there.
@@ -818,18 +818,24 @@ impl Screen {
             // A line in the room it came through says so too.
             Event::Invited(r) => self.app.status = Some(invite_line(&r)),
             // A held text that waited past a change in who is in the room:
-            // the words come back to the box, on the line after any words
-            // already there.
+            // in the open room, the words come back to the box, above any
+            // words already there, which are newer. In another room, the
+            // status line names the room and quotes the words' start, and
+            // Up in that room brings them back.
             Event::NotSent { group, text } => {
                 if Some(group) != self.app.selected {
-                    self.app.status = Some(NOT_SENT.into());
+                    let room = self.room_name(group);
+                    let quote = fit(text.lines().next().unwrap_or(""), 40);
+                    self.app.keep_for_up(group, &text);
+                    self.app.status = Some(format!(
+                        "Not sent in {room}, because the people there changed while it waited: \"{quote}\". Open {room} and press Up to get it back."
+                    ));
                 } else if self.app.input.is_empty() {
                     self.app.input = text;
                     self.app.status = Some(NOT_SENT.into());
                 } else {
-                    self.app.input.push('\n');
-                    self.app.input.push_str(&text);
-                    self.app.status = Some(NOT_SENT_AFTER.into());
+                    self.app.input = format!("{text}\n{}", self.app.input);
+                    self.app.status = Some(NOT_SENT_ABOVE.into());
                 }
             }
             _ => {}
@@ -2296,9 +2302,9 @@ mod tests {
 
     /// A held text that ends not sent while words are already in the box
     /// (the person typed more, or a new text's words came back first) goes
-    /// on the line after them, and the status line says where it is.
+    /// above them, since it is older, and the status line says where it is.
     #[tokio::test]
-    async fn a_held_text_not_sent_goes_after_words_already_in_the_box() {
+    async fn a_held_text_not_sent_goes_above_words_already_in_the_box() {
         let srv = socketchat_testkit::TestServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let mut client =
@@ -2314,8 +2320,8 @@ mod tests {
             group: g,
             text: "earlier words".into(),
         }]);
-        assert_eq!(s.app.input, "new words\nearlier words");
-        assert_eq!(s.app.status.as_deref(), Some(super::NOT_SENT_AFTER));
+        assert_eq!(s.app.input, "earlier words\nnew words");
+        assert_eq!(s.app.status.as_deref(), Some(super::NOT_SENT_ABOVE));
     }
 
     /// A text whose post went out and whose answer never came may be in
@@ -2978,15 +2984,56 @@ mod tests {
             bo.app.status.as_deref(),
             Some("Not sent, because the people in this room changed while it waited. Send it again if you still want to.")
         );
-        // Words already in the box stay, and the held text's words go on
-        // the line after them; the status line says where they are.
+        // Words already in the box stay, and the held text's words, which
+        // are older, go above them; the status line says where they are.
         bo.app.input = "typing".into();
         bo.on_event(Event::NotSent {
             group: g,
             text: "another".into(),
         });
-        assert_eq!(bo.app.input, "typing\nanother");
-        assert_eq!(bo.app.status.as_deref(), Some(super::NOT_SENT_AFTER));
+        assert_eq!(bo.app.input, "another\ntyping");
+        assert_eq!(bo.app.status.as_deref(), Some(super::NOT_SENT_ABOVE));
+    }
+
+    /// A held text not sent in a room that is not open: the status line
+    /// names the room and quotes the start of the words, the open room's
+    /// box is left alone, and Up in that room brings the words back.
+    #[tokio::test]
+    async fn a_held_text_not_sent_in_another_room_is_named_and_kept_for_up() {
+        let srv = TestServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client =
+            Client::create_profile(dir.path(), socketchat_testkit::passphrase(), "Ada")
+                .await
+                .unwrap();
+        client.join(&srv.server_invite()).await.unwrap();
+        let open = client.create_group("Front room").await.unwrap();
+        let other = client.create_group("Back room").await.unwrap();
+        let mut s = Screen::new(client);
+        s.act(Action::Select(open)).await;
+        s.app.input = "typing here".into();
+        let words = "a long message for the people in the back room, who changed";
+        s.on_events(vec![Event::NotSent {
+            group: other,
+            text: words.into(),
+        }]);
+        assert_eq!(s.app.input, "typing here", "the open room's box changed");
+        let status = s.app.status.clone().unwrap_or_default();
+        assert_eq!(
+            status,
+            "Not sent in Back room, because the people there changed while it waited: \"a long message for the people in the ba…\". Open Back room and press Up to get it back."
+        );
+        s.app.input.clear();
+        s.act(Action::Select(other)).await;
+        let vm = s.view();
+        let up = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Up,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        for a in s.app.handle_key(up, &vm) {
+            s.act(a).await;
+        }
+        assert_eq!(s.app.input, words);
     }
 
     /// On a server from before 0.5.2, /settings says it cannot keep them.
