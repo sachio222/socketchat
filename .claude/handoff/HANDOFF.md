@@ -30,11 +30,13 @@ Commits on `stall-fix`:
 | 8c53c9e | Chat screen: a held text kept back in a room that is not open is named and comes back with Up; older words above newer |
 | 8b08729 | Docs for round 1 |
 
-Workspace suite: 1,232 passed, 0 failed (per the builder's report; rerun it).
+Workspace suite: 1,232 passed, 0 failed on macOS (builder); 1,231 passed, 0 failed on Linux, where one macOS-only test does not run.
 
 ## Next steps, in order
 
-1. **Scoped re-review of review round 1** (diff `4d9ecbe..8b08729`). Verdict each item ADDRESSED or NOT, with file:line, and look for new breakage in that diff only. The items:
+Steps 1 and 2 are done: see "Re-review of round 1" and "Flaky test" at the end of `stall-fix-report.md`. Every item is ADDRESSED; the flake was a race in the test, fixed in the test.
+
+1. **Done: scoped re-review of review round 1** (diff `4d9ecbe..8b08729`). Verdict each item ADDRESSED or NOT, with file:line, and look for new breakage in that diff only. The items:
    1. (Critical) The quiet clock counted decrypted TLS records, so honest links below about 64 kbit/s were cut while bytes flowed. Required: count raw TCP bytes; test at 1 KiB per 250 ms with a reply over 16 KiB must stay connected.
    2. (Important) A server that says hello and then goes silent cost about 2 s of every 3 s, forever, because sign-in and the following sync ran in the loop and retries were a fixed 1 s. Required: sign in inside the background try, backoff with jitter, and true "how long" sentences in the docs.
    3. (Important) The server's hourly retention sweep held the single DB mutex with unbatched deletes; a sweep over 2 s would drop every client at once. Required: batched, off the async workers, requests served during a big sweep; trade-off stated in the Failure rows.
@@ -44,7 +46,7 @@ Workspace suite: 1,232 passed, 0 failed (per the builder's report; rerun it).
    7. Docs: lossy or congested links see more `disconnected`/`reconnected` and more `outcome-unknown` than before.
    8. Older words above newer in the box (reverse-order race).
    9. Contracts: the CLI opening now has one overall 10 s limit.
-2. **Investigate the flaky test** `pipe_invite_lets_a_new_member_in_verified` (failed once in an extra run, no panic text kept, passed 9 reruns). Run it in a loop with output captured; find the cause before changing anything.
+2. **Done: the flaky test** `pipe_invite_lets_a_new_member_in_verified` (failed once in an extra run, no panic text kept, passed 9 reruns). Run it in a loop with output captured; find the cause before changing anything.
 3. **Re-check the 2 s quiet limit against real latency** if the owner asks: the planned Ephemeral chat page will run the aarch64 binary in a browser Linux VM whose network goes through a WebSocket relay; measure round-trip there before relying on 2 s.
 4. When the re-review is clean, tell the owner it is ready to merge. The owner decides.
 

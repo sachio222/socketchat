@@ -170,3 +170,40 @@ Commits on top of 4d9ecbe; not pushed, merged or tagged; no new crates, no lockf
 1. The pipe suite failure seen once (`pipe_invite_lets_a_new_member_in_verified`) is unexplained; it could be load timing or a 2 s cut under 40 parallel tests. The next two gates did not show it.
 2. A server that answers sign-in and then goes silent on the sync still costs the loop 2 s per adopt. Backoff spreads that out, and it is documented; closing it needs the concurrent per-server sync from the open item.
 3. The sweep test takes about 20 s, and the slow-link test about 35 s.
+
+# Re-review of round 1 (diff 4d9ecbe..8b08729)
+
+All nine items from review round 1 are addressed, and the diff adds no new breakage that blocks a merge. Checked on Linux (x86_64, 4 cores) with toolchain 1.98.1: fmt clean, clippy clean, workspace 1,231 passed, 0 failed, 0 ignored across 56 binaries. The builder's 1,232 includes `a_mode_that_cannot_change_is_a_warning`, which runs on macOS only.
+
+| Item | Verdict | Where |
+|---|---|---|
+| 1. Quiet clock counted TLS records | ADDRESSED | `Stamped` under TLS stamps each raw TCP read (crates/socketchat-core/src/net.rs:234, wired at :351); the reader task no longer stamps. `a_slow_link_that_keeps_sending_is_not_cut_off` at 1 KiB per 250 ms: sync 15.12 to 15.13 s over three runs, connection up. |
+| 2. Hello-then-silent server cost 2 s of every 3 s | ADDRESSED | Sign-in runs in the background try (`SignIn`, client.rs:386, :419; `dial` :1460; `adopt` signs in only with keys added since, :1486). `retry::Backoff` (retry.rs:24) is used by the pipe (pipe/mod.rs:129) and the chat screen (run.rs:372). `pipe_is_not_held_up_by_a_server_that_says_hello_then_nothing`: waits 0.03 to 4 ms over three runs, B said hello to 2 or 3 times. Docs no longer say "once". |
+| 3. Retention sweep held the DB mutex | ADDRESSED | Batches of 500 with a 2 ms pause (retention.rs:18, :23, :112, :150), hourly run on `spawn_blocking` (server lib.rs:311). All swept tables are rowid tables and `log.mls` is NOT NULL, so the rowid batching matches the old statements. `requests_are_answered_while_the_sweep_runs`: slowest request 155 to 181 ms over three runs (limit 300 ms), sweep 19 to 21 s. Trade-off stated in the Failure row (contract line 119). |
+| 4. PROVEN row without an assertion | ADDRESSED | `disconnected` with `server` = B asserted (crates/socketchat/tests/pipe.rs:1556). |
+| 5. CHANGELOG said a held text in another room returns to the box | ADDRESSED | Status line names the room and quotes the words, `App::keep_for_up` keeps them for Up (run.rs:829, app.rs:1213); CHANGELOG line 9 matches. |
+| 6. Large non-file requests on slow uplinks | ADDRESSED | docs/pipe.md:91, contract line 119. |
+| 7. More disconnects and outcome-unknown on lossy links | ADDRESSED | docs/pipe.md:91, contract line 119, CHANGELOG line 15. |
+| 8. Older words above newer | ADDRESSED | run.rs:838. Every path that puts words back traced: older words end above newer in each. |
+| 9. One overall 10 s CLI opening | ADDRESSED | Contract line 120. |
+
+Extra runs (three each): pipe suite 40/40; core silent sync 2.010 to 2.011 s; slow hello 2.010 s; chat screen first sync 2.013 to 2.017 s, second 9 to 11 ms; quiet limit 2.001 s; slow uplink 5.02 to 5.04 s (3.84 to 3.94 s on the builder's machine; still under its limit).
+
+Minor findings in the diff, none blocking:
+
+- CHANGELOG line 15 says Socketchat gives a server 2 seconds to open a connection; the background try gets 10 seconds. docs/pipe.md says both.
+- Contract line 221 says the sweep was measured over four runs; the report above lists five.
+- `quota::sweep_counts` still deletes its two counter tables in one statement each. Those tables are bounded by the quota window, so this is small.
+- No test checks rooms' byte counts after a sweep that spans several 500-row batches; `expired_messages_free_space` covers the single-batch case.
+- `Client::dial` returns no try when reading pending joins fails (`sign_in_keys(..).ok()?`), so such a server is not retried until the next loop turn.
+- In the chat screen, a held text for a room that no longer has a summary says "Open this room and press Up", which a person cannot act on.
+
+# Flaky test: pipe_invite_lets_a_new_member_in_verified
+
+Cause: a race in the test, not in socketchat. When a join needs someone to let the joiner in, `socketchat join` syncs three times before it exits (`sync_and_report`, crates/socketchat/src/main.rs:913). Under load, Ada's pipe sometimes lets Bo in before those syncs end, so the join itself prints "You joined Demo", and every later `socketchat sync` prints nothing. The test read only the later syncs, so after 20 tries it failed at the assertion with an empty message, which is why no panic text was kept.
+
+Evidence: 0 of 20 runs failed alone, 1 of 120 with 8 copies at once, 4 of 300 with 12 at once. With each step's output printed, all four failures showed the join's output containing "You joined Demo. The person who invited you is verified.", every sync after it empty, and Ada's pipe printing the expected `joined` event.
+
+Fix: the test reads the join's output first and syncs only while that has not said Bo is in. After the fix: 300 of 300 passed with 12 at once.
+
+A separate failure appeared once with 8 copies at once: "server did not start" in `server_with_config` (crates/socketchat/tests/common/mod.rs:97). `free_port` binds port 0 and lets it go before the server binds it, so another test can take it first. Same class as the known port reuse in `restart_server` and `blackhole`.
