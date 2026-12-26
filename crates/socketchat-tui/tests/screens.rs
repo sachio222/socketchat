@@ -1069,7 +1069,7 @@ fn details_lines_say_each_fact() {
             "Closing: 1 of 2 admins agree",
             "",
             "Encryption: end-to-end, MLS (RFC 9420)",
-            "Post-quantum: yes for messages and files (ML-KEM-768 + X25519). Signatures and the link to the server are not post-quantum yet.",
+            "Post-quantum: yes for messages and files (ML-KEM-768 + X25519). The server link uses ML-KEM-768 + X25519 when the server supports it. Signatures are not post-quantum yet.",
             "The server cannot see: messages, files, names, room name, topic.",
             "The server sees: when messages move, message sizes in 256-byte blocks, file sizes, IP addresses, a random key for each member, which of them are admins, and the room's settings.",
         ]
@@ -2948,7 +2948,7 @@ fn encryption_notice(state: &JoinCheck, is_dm: bool, others_verified: bool) -> L
     LineView {
         time: "09:10:00".into(),
         sender: String::new(),
-        text: encryption_text(state, is_dm, others_verified),
+        text: encryption_text(state, is_dm, others_verified, true),
         notice: true,
         mine: false,
         topic: false,
@@ -2960,29 +2960,33 @@ fn encryption_notice(state: &JoinCheck, is_dm: bool, others_verified: bool) -> L
 #[test]
 fn the_encryption_line_says_what_the_room_is() {
     assert_eq!(
-        encryption_text(&JoinCheck::Checked, false, true),
+        encryption_text(&JoinCheck::Checked, false, true, true),
         "End-to-end encrypted. Only the people in the People list can read this room. The server passes messages along but cannot read them. /details says what it can see."
     );
     assert_eq!(
-        encryption_text(&JoinCheck::Checked, true, true),
+        encryption_text(&JoinCheck::Checked, false, true, false),
+        "End-to-end encrypted (without post-quantum protection). Only the people in the People list can read this room. The server passes messages along but cannot read them. /details says what it can see."
+    );
+    assert_eq!(
+        encryption_text(&JoinCheck::Checked, true, true, true),
         "End-to-end encrypted. Only the two of you can read this chat. The server passes messages along but cannot read them. /details says what it can see."
     );
     let waiting = JoinCheck::Waiting {
         inviter: "Ada".into(),
     };
     assert_eq!(
-        encryption_text(&waiting, false, false),
+        encryption_text(&waiting, false, false, true),
         "End-to-end encrypted. Waiting for Ada to confirm your invite, so nobody here is verified yet. The server passes messages along but cannot read them. /details says what it can see."
     );
     // Someone verified in another room shows verified here too, so the
     // line names only the inviter.
     assert_eq!(
-        encryption_text(&waiting, false, true),
+        encryption_text(&waiting, false, true, true),
         "End-to-end encrypted. Waiting for Ada to confirm your invite, so Ada is not verified yet. The server passes messages along but cannot read them. /details says what it can see."
     );
     for dm in [false, true] {
         assert_eq!(
-            encryption_text(&JoinCheck::Unchecked, dm, false),
+            encryption_text(&JoinCheck::Unchecked, dm, false, true),
             "End-to-end encrypted. The server passes messages along but cannot read them. /details says what it can see."
         );
     }
@@ -3288,7 +3292,9 @@ fn encryption_words_avoid_promises_the_app_cannot_keep() {
         },
     ] {
         for dm in [false, true] {
-            texts.push(encryption_text(&state, dm, false));
+            for pq in [true, false] {
+                texts.push(encryption_text(&state, dm, false, pq));
+            }
         }
     }
     let mut d = details();
@@ -3415,7 +3421,7 @@ fn status_lines_say_each_fact() {
             "Has a topic: yes",
             "Encryption: end-to-end, MLS (RFC 9420)",
             "Suite: MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519 (0x004F)",
-            "Post-quantum: yes for messages and files (ML-KEM-768 + X25519). Signatures and the link to the server are not post-quantum yet.",
+            "Post-quantum: yes for messages and files (ML-KEM-768 + X25519). The server link uses ML-KEM-768 + X25519 when the server supports it. Signatures are not post-quantum yet.",
             "",
             "App",
             &format!("Version: {}", env!("CARGO_PKG_VERSION")),

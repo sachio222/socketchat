@@ -257,6 +257,8 @@ pub struct EncryptionLine {
     /// When it was placed.
     pub at_unix: u64,
     pub state: JoinCheck,
+    /// Whether the room's MLS suite uses post-quantum key exchange.
+    pub post_quantum: bool,
 }
 
 /// What a room says when someone shows under the name of a person this
@@ -1840,9 +1842,16 @@ impl Client {
             let proof = invite_proof(&secret, &gid, &pending.key.public());
             self.store.owe_proof(&gid, &pending.token, &proof)?;
         }
+        let is_pq = crate::suite::post_quantum(mls.ciphersuite());
         self.store.delete_pending_join(&pending.token)?;
         self.groups.insert(gid, Live { row, mls });
         self.joins.push((gid, verification));
+        if !is_pq {
+            self.emit(Event::Warning(
+                "This chat uses the standard encryption suite without post-quantum protection."
+                    .into(),
+            ));
+        }
         // The profile is owed the same way until it goes out, which in a
         // room that limits fast posting may be a later sync.
         self.owe_repost(gid)?;
@@ -4516,6 +4525,7 @@ impl Client {
             after_seq,
             at_unix,
             state,
+            post_quantum: self.room_suite(gid).is_some_and(crate::suite::post_quantum),
         })
     }
 

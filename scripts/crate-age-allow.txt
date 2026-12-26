@@ -1,5 +1,4 @@
 # Crates younger than 30 days that the dependency tree can't hold back.
 # One per line: name version reason. Each entry covers that exact version.
-openmls 0.9.1 required by socketchat-core, which pins openmls =0.9.1
-rustls-webpki 0.103.16 fixes RUSTSEC-2026-0382 (distrusted emSign intermediates), which reaches the update check; one-off exception approved by Jake 2026-10-24
-ctutils 0.4.4 fixes RUSTSEC-2026-0385 (non-constant-time masks) in code the encryption runs; published by RustCrypto's release workflow, source diff reviewed; one-off exception approved by Jake 2026-10-26
+serde_json 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 (stack overflow parsing Value, reaches socketchat pipe stdin) and RUSTSEC-2026-0659
+pin-project-lite 0.2.19 only unyanked release on crates.io (all <=0.2.18 yanked)

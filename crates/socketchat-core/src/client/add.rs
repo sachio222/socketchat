@@ -19,8 +19,8 @@ use super::{
     Client, DmAsk, Event, MemberView, ADD_LINK_PREFIX,
 };
 use crate::add::{
-    knows_add, new_ask, new_key_pair, open_answer, open_offer, seal_answer, seal_offer, Answer,
-    AskId, Context, Offer, Sealed, ADD_KEY_LEN, ADD_TTL_SECS,
+    knows_add, knows_pq_add, new_ask, new_key_pair_for, open_answer_with, open_offer_with,
+    seal_answer, seal_offer, AddKem, Answer, AskId, Context, Offer, Sealed, ADD_TTL_SECS,
 };
 use crate::invite::{key_packages_with, pick_key_package};
 use crate::keys::{Key, KeyPair};
@@ -299,7 +299,7 @@ impl Client {
                 "You already invited {shown} to this room. This room says when they join."
             )));
         }
-        let (via, to) = self.add_route(&who)?;
+        let (via, to, kem) = self.add_route(&who)?;
         let server_id = self.server_of(&target)?;
         if !skip && !is_admin && self.server_lets_members_invite(server_id).await == Some(false) {
             return Err(other(
@@ -324,7 +324,8 @@ impl Client {
         };
         self.store
             .save_invite_made(&token, server_id, Some(&target), expires_unix)?;
-        let kp = new_key_pair(self.prov.crypto()).ok_or_else(|| other("could not make a key"))?;
+        let kp = new_key_pair_for(self.prov.crypto(), kem)
+            .ok_or_else(|| other("could not make a key"))?;
         let now = self.now();
         let via_name = self.label(&via);
         let row = AddOut {
@@ -526,8 +527,8 @@ impl Client {
     /// this kind of invite, and they are still a member. A direct chat
     /// comes first, then the smallest room, as fewer people see that an
     /// invite went by.
-    fn add_route(&self, who: &Candidate) -> Result<(GroupId, Key), CoreError> {
-        let mut usable: Vec<(bool, usize, String, GroupId, Key)> = Vec::new();
+    fn add_route(&self, who: &Candidate) -> Result<(GroupId, Key, AddKem), CoreError> {
+        let mut usable: Vec<(bool, usize, String, GroupId, Key, AddKem)> = Vec::new();
         let mut too_old = false;
         let mut held = None;
         for (g, k) in &who.rooms {
@@ -551,17 +552,23 @@ impl Client {
                 too_old = true;
                 continue;
             }
+            let kem = if knows_pq_add(version.as_deref()) {
+                AddKem::XWing
+            } else {
+                AddKem::X25519
+            };
             usable.push((
                 !live.row.is_dm,
                 live.mls.members().count(),
                 self.label(g),
                 *g,
                 *k,
+                kem,
             ));
         }
         usable.sort_by(|a, b| (a.0, a.1, &a.2, a.3 .0).cmp(&(b.0, b.1, &b.2, b.3 .0)));
-        if let Some((.., g, k)) = usable.first() {
-            return Ok((*g, *k));
+        if let Some((.., g, k, kem)) = usable.first() {
+            return Ok((*g, *k, *kem));
         }
         if too_old {
             return Err(other(format!(
@@ -817,11 +824,10 @@ impl Client {
         ask: AskId,
         reply_key: Vec<u8>,
     ) -> Result<(), CoreError> {
-        if self.my_group_key(gid) != Some(to)
-            || sender == to
-            || reply_key.len() != ADD_KEY_LEN
-            || self.store.profile_held(&gid)?
-        {
+        let Some(kem) = AddKem::from_pk_len(reply_key.len()) else {
+            return Ok(());
+        };
+        if self.my_group_key(gid) != Some(to) || sender == to || self.store.profile_held(&gid)? {
             return Ok(());
         }
         let Some(identity) = self
@@ -851,7 +857,7 @@ impl Client {
         {
             return Ok(());
         }
-        let Some(kp) = new_key_pair(self.prov.crypto()) else {
+        let Some(kp) = new_key_pair_for(self.prov.crypto(), kem) else {
             return Ok(());
         };
         self.store.save_add_in(&AddIn {
@@ -889,7 +895,10 @@ impl Client {
             || row.to != sender
             || self.my_group_key(gid) != Some(to)
             || row.step != out_step::ASKED
-            || key.len() != ADD_KEY_LEN
+            // Require the responder's key to match the KEM we asked with,
+            // preventing a downgrade from X-Wing to classical X25519.
+            || key.len() != row.reply_pk.len()
+            || AddKem::from_pk_len(key.len()).is_none()
         {
             return Ok(());
         }
@@ -925,7 +934,11 @@ impl Client {
             from: &sender,
             to: &to,
         };
-        let Some(mut offer) = open_offer(self.prov.crypto(), &row.my_sk, &cx, sealed) else {
+        let Some(kem) = AddKem::from_pk_len(row.my_pk.len()) else {
+            return Ok(());
+        };
+        let Some(mut offer) = open_offer_with(self.prov.crypto(), kem, &row.my_sk, &cx, sealed)
+        else {
             return Ok(());
         };
         let now = self.now();
@@ -1018,7 +1031,11 @@ impl Client {
             from: &sender,
             to: &to,
         };
-        if let Some(answer) = open_answer(self.prov.crypto(), &row.reply_sk, &cx, sealed) {
+        let Some(kem) = AddKem::from_pk_len(row.reply_pk.len()) else {
+            return Ok(());
+        };
+        if let Some(answer) = open_answer_with(self.prov.crypto(), kem, &row.reply_sk, &cx, sealed)
+        {
             row.key_packages = Some(answer.key_packages);
             row.step = out_step::ADD;
             self.store.save_add_out(&row)?;

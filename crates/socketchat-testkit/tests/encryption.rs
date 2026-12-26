@@ -312,3 +312,191 @@ async fn a_member_is_introduced_once_their_profile_arrives() {
     );
     assert_eq!(later.name, "Bo");
 }
+
+#[tokio::test]
+async fn joining_a_classical_suite_room_warns_and_flags_encryption_line() {
+    let s = TestServer::start().await;
+    let mut a = TestClient::new(&s, "Ada").await;
+    a.test_standard_suite(true);
+    let plain = a.create_group("Plain").await.unwrap();
+    let mut b = TestClient::new(&s, "Bo").await;
+    b.join(&a.invite(Some(plain), false).await.unwrap().0)
+        .await
+        .unwrap();
+    a.sync().await.unwrap();
+    b.sync().await.unwrap();
+    let events = b.take_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            socketchat_core::client::Event::Warning(w) if w.contains("without post-quantum protection")
+        )),
+        "expected a non-PQ warning when joining a 0x0001 room: {events:?}"
+    );
+    let line = b.encryption_line(plain).expect("encryption line");
+    assert!(!line.post_quantum);
+
+    // By contrast, joining a default PQ room raises no non-PQ warning and marks
+    // the encryption line as post-quantum.
+    a.test_standard_suite(false);
+    let pq = a.create_group("Quantum").await.unwrap();
+    b.join(&a.invite(Some(pq), false).await.unwrap().0)
+        .await
+        .unwrap();
+    a.sync().await.unwrap();
+    b.sync().await.unwrap();
+    let events = b.take_events();
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            socketchat_core::client::Event::Warning(w) if w.contains("without post-quantum protection")
+        )),
+        "unexpected non-PQ warning for PQ room: {events:?}"
+    );
+    assert!(b.encryption_line(pq).expect("encryption line").post_quantum);
+}
+
+#[tokio::test]
+async fn tls_negotiates_x25519mlkem768_and_falls_back_to_classical_x25519() {
+    use sha2::Digest as _;
+    use socketchat_core::net::Conn;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let s = TestServer::start().await;
+    let conn = Conn::connect("127.0.0.1", s.addr().port(), s.server_invite().cert_fpr)
+        .await
+        .unwrap();
+    assert!(
+        conn.tls_post_quantum(),
+        "new client <-> new server must negotiate hybrid X25519MLKEM768"
+    );
+
+    // Classical ring-only TLS 1.3 server (simulating a <= 0.7.0 server):
+    // our PQ client falls back seamlessly to X25519 in 1 RTT.
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_der = ck.cert.der().clone();
+    let fpr: [u8; 32] = sha2::Sha256::digest(cert_der.as_ref()).into();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        ck.signing_key.serialize_der(),
+    ));
+    let ring_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key)
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(ring_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let kx = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
+        assert_eq!(kx, Some(rustls::NamedGroup::X25519));
+        let mut buf = [0u8; 64];
+        let _ = tls.read(&mut buf).await;
+        let ok = socketchat_proto::msg::to_frame(&socketchat_proto::msg::ServerFrame::HelloOk {
+            version: socketchat_proto::PROTOCOL_VERSION,
+        })
+        .unwrap();
+        tls.write_all(&ok).await.unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+    let legacy_conn = Conn::connect("127.0.0.1", port, fpr).await.unwrap();
+    assert!(
+        !legacy_conn.tls_post_quantum(),
+        "classical-only server should fall back to X25519"
+    );
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn invite_by_name_uses_pq_xwing_for_0_7_0_and_falls_back_for_0_6_2() {
+    use socketchat_core::add::{ADD_KEY_LEN, PQ_ADD_ENC_LEN, PQ_ADD_KEY_LEN};
+    use socketchat_core::appmsg::AppMsg;
+
+    let s = TestServer::start().await;
+    let (shared, mut a, mut b) = pair(&s).await;
+    let target = a.create_group("Secret Club").await.unwrap();
+    let mut c = TestClient::new(&s, "Cy").await;
+    c.join(&a.invite(Some(shared), false).await.unwrap().0)
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c]).await;
+
+    // Default 0.7.0 <-> 0.7.0 uses X-Wing (1216-byte keys, 1120-byte enc).
+    a.invite_member(target, "Bo").await.unwrap();
+    settle(&mut [&mut a, &mut b, &mut c]).await;
+    let inv = b.find_invite(Some("Secret Club")).unwrap();
+    b.accept_invite(&inv).await.unwrap();
+    settle(&mut [&mut a, &mut b, &mut c]).await;
+
+    assert!(b.members(target).iter().any(|m| m.me));
+    let msgs: Vec<AppMsg> = c
+        .test_app_seen()
+        .iter()
+        .filter_map(|raw| AppMsg::decode(raw))
+        .collect();
+    assert!(
+        msgs.iter().any(
+            |m| matches!(m, AppMsg::AddAsk { reply_key, .. } if reply_key.len() == PQ_ADD_KEY_LEN)
+        ),
+        "expected 1216-byte X-Wing reply_key in AddAsk for 0.7.0 peer"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, AppMsg::AddKey { key, .. } if key.len() == PQ_ADD_KEY_LEN)),
+        "expected 1216-byte X-Wing key in AddKey for 0.7.0 peer"
+    );
+    assert!(
+        msgs.iter().any(
+            |m| matches!(m, AppMsg::AddOffer { sealed, .. } if sealed.enc.len() == PQ_ADD_ENC_LEN)
+        ),
+        "expected 1120-byte X-Wing enc in AddOffer for 0.7.0 peer"
+    );
+    assert!(
+        msgs.iter().any(
+            |m| matches!(m, AppMsg::AddAnswer { sealed, .. } if sealed.enc.len() == PQ_ADD_ENC_LEN)
+        ),
+        "expected 1120-byte X-Wing enc in AddAnswer for 0.7.0 peer"
+    );
+
+    // A peer announcing 0.6.2 receives a classical 32-byte X25519 AddAsk and completes cleanly.
+    let target2 = a.create_group("Legacy Club").await.unwrap();
+    let mut legacy = TestClient::new(&s, "Le").await;
+    legacy.test_announce_version("0.6.2");
+    legacy
+        .join(&a.invite(Some(shared), false).await.unwrap().0)
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut legacy]).await;
+
+    a.invite_member(target2, "Le").await.unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut legacy]).await;
+    let inv2 = legacy.find_invite(Some("Legacy Club")).unwrap();
+    legacy.accept_invite(&inv2).await.unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut legacy]).await;
+
+    assert!(legacy.members(target2).iter().any(|m| m.me));
+    let msgs2: Vec<AppMsg> = c
+        .test_app_seen()
+        .iter()
+        .filter_map(|raw| AppMsg::decode(raw))
+        .collect();
+    assert!(
+        msgs2.iter().any(
+            |m| matches!(m, AppMsg::AddAsk { reply_key, .. } if reply_key.len() == ADD_KEY_LEN)
+        ),
+        "expected 32-byte X25519 reply_key fallback in AddAsk for 0.6.2 peer"
+    );
+}

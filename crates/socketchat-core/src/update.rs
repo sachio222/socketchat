@@ -481,13 +481,11 @@ async fn ask_github() -> Option<Version> {
         if roots.is_empty() {
             return None;
         }
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .ok()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let cfg = rustls::ClientConfig::builder_with_provider(crate::tls_pq::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let tcp = TcpStream::connect((GITHUB_API, 443)).await.ok()?;
         let name = ServerName::try_from(GITHUB_API).ok()?;
         let tls = TlsConnector::from(Arc::new(cfg))

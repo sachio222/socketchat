@@ -12,23 +12,15 @@ This is the work planned after Socketchat v4.0, in priority order. Each item say
 
 **How to help.** Follow the IETF MLS working group and report specifications or implementations that fit. If you know anonymous credential systems, review designs that could sit beside MLS.
 
-## 2. Post-quantum protection for the connection
+## 2. Move to the final post-quantum MLS suite and hybrid signatures
 
-**What it is.** The connection between an app and the server uses TLS 1.3 with classical X25519 key exchange. Message and file contents inside it already have post-quantum protection through MLS; the connection itself does not. rustls, the TLS library Socketchat uses, offers the hybrid X25519MLKEM768 key exchange through its aws-lc-rs crypto provider.
+**What it is.** Socketchat's default suite, 0x004F, comes from an IETF draft (`draft-ietf-mls-pq-ciphersuites`) that is not final, and all signatures today use classical Ed25519 (while message, file, invite-by-name and TLS 1.3 key exchange use hybrid ML-KEM-768 + X25519). When the IETF publishes the final post-quantum MLS suite and hybrid signature suites (ML-DSA + Ed25519), new groups should adopt them.
 
-**Why it is not in v4.0.** Socketchat uses rustls with the ring provider, which has no ML-KEM. Switching to aws-lc-rs adds a native library that must build and pass tests on every platform the project supports: macOS, Windows, and Linux on Intel, AMD and 64-bit ARM. The move should also wait for rustls 0.23.46 or later, which fixes a downgrade problem in hybrid key exchange (RUSTSEC-2026-0349).
+**Why it is not in v4.0.** The final suite does not exist yet, and switching signatures from 32-byte Ed25519 keys to multi-kilobyte ML-DSA keys changes wire formats and identity fingerprints across every client and server. The suite choice already sits in one file, `crates/socketchat-core/src/suite.rs`. Existing groups are harder: MLS fixes a group's suite for its whole life. RFC 9420 has a ReInit proposal for moving a group to a new suite, and the v4.0 server refuses it today.
 
-**How to help.** Try the aws-lc-rs provider on Linux x86_64, macOS arm64 and Linux aarch64, and report build times and memory use on a Raspberry Pi.
+**How to help.** Track the draft and OpenMLS's support for hybrid signatures. Design how a group moves to a new suite, whether through ReInit or by starting a new group with the same members.
 
-## 3. Move to the final post-quantum MLS suite
-
-**What it is.** Socketchat's default suite, 0x004F, comes from an IETF draft that is not final. When the IETF publishes the final post-quantum suite, new groups should use it.
-
-**Why it is not in v4.0.** The final suite does not exist yet. The suite choice already sits in one file, `crates/socketchat-core/src/suite.rs`. Existing groups are harder: MLS fixes a group's suite for its whole life. RFC 9420 has a ReInit proposal for moving a group to a new suite, and the v4.0 server refuses it today.
-
-**How to help.** Track the draft and OpenMLS's support for it. Design how a group moves to a new suite, whether through ReInit or by starting a new group with the same members.
-
-## 4. More than one device per person
+## 3. More than one device per person
 
 **What it is.** Using one identity on a laptop and a phone at once. MLS supports this: each device would be its own member of the group, tied to the person's identity key.
 
@@ -36,7 +28,7 @@ This is the work planned after Socketchat v4.0, in priority order. Each item say
 
 **How to help.** Propose a linking design in an issue. It must keep identity keys off the server.
 
-## 5. A graphical app
+## 4. A graphical app
 
 **What it is.** A desktop or phone app with windows and touch, beside the terminal app.
 
@@ -44,7 +36,7 @@ This is the work planned after Socketchat v4.0, in priority order. Each item say
 
 **How to help.** Build a prototype on `socketchat-core`. [docs/architecture.md](docs/architecture.md) describes its events and calls.
 
-## 6. Servers that talk to each other (exploratory)
+## 5. Servers that talk to each other (exploratory)
 
 **What it is.** Federation: people on different servers sharing one group.
 

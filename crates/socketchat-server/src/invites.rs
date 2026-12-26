@@ -49,20 +49,14 @@ fn key_packages_ok(blob: &[u8], mailbox: &Key) -> bool {
 
 /// Whether every KeyPackage in a lodged blob says its app knows room
 /// settings. Run after [`key_packages_ok`].
-fn takes_settings_all(blob: &[u8]) -> bool {
+fn takes_settings_all(crypto: &openmls_rust_crypto::RustCrypto, blob: &[u8]) -> bool {
     let Ok(kps) = from_body::<Vec<Vec<u8>>>(blob) else {
         return false;
     };
     kps.iter().all(|b| {
         KeyPackageIn::tls_deserialize_exact(b)
             .ok()
-            .and_then(|kp| {
-                kp.validate(
-                    &openmls_rust_crypto::RustCrypto::default(),
-                    ProtocolVersion::Mls10,
-                )
-                .ok()
-            })
+            .and_then(|kp| kp.validate(crypto, ProtocolVersion::Mls10).ok())
             .is_some_and(|kp| socketchat_core::suite::takes_settings(kp.leaf_node().capabilities()))
     })
 }
@@ -118,7 +112,7 @@ pub fn redeem(
         .rules
         .get(&db, &group)
         .is_some_and(|r| !r.settings.is_default());
-    if has_settings && !takes_settings_all(&key_package) {
+    if has_settings && !takes_settings_all(&state.crypto, &key_package) {
         return Response::Refused(
             "this room needs Socketchat 0.5.2 or later; update Socketchat, then ask for a new invite link".into(),
         );

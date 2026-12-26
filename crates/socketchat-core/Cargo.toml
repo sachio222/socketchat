@@ -33,6 +33,8 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-native-certs.workspace = true
 chacha20poly1305.workspace = true
+ml-kem.workspace = true
+x-wing.workspace = true
 
 # The profile folder check asks the system which account this app runs as.
 [target.'cfg(unix)'.dependencies]

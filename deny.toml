@@ -7,30 +7,18 @@ all-features = true
 # Fail on any known vulnerability or unmaintained crate.
 yanked = "deny"
 ignore = [
-    # rustls 0.23.46 fixes these; it is under 30 days old, so it waits for
-    # the project's dependency-age rule. None of them applies here:
-    { id = "RUSTSEC-2026-0346", reason = "needs a custom ClientSessionStore that Debug-prints session values; socketchat has none" },
-    { id = "RUSTSEC-2026-0347", reason = "needs Encrypted Client Hello; socketchat does not use ECH" },
-    { id = "RUSTSEC-2026-0348", reason = "needs the brotli feature; it is off" },
-    { id = "RUSTSEC-2026-0349", reason = "downgrade of a hybrid TLS key exchange; socketchat's TLS uses ring with classical groups only" },
     # Build-time macro crate under hpke-rs (libcrux hax-lib); no maintained
     # replacement upstream yet, and it does not run in socketchat.
     { id = "RUSTSEC-2026-0173", reason = "proc-macro used only at build time by hpke-rs dependencies" },
-    # tokio 1.53.3 fixes this; it is under 30 days old, so it waits for the
-    # dependency-age rule.
-    { id = "RUSTSEC-2026-0386", reason = "needs tokio::io::unix::AsyncFd; socketchat uses none" },
     # crypto-bigint 0.5 arrives through elliptic-curve 0.13 under OpenMLS's
     # P-256, P-384 and K-256 code, and only 0.7.6 has the fix.
     { id = "RUSTSEC-2026-0387", reason = "socketchat makes keys only for X25519, ML-KEM and Ed25519, so those curves never hold its secrets" },
-    # url 2.5.9 fixes this; it is under 30 days old, so it waits for the
-    # dependency-age rule until 2026-12-20.
-    { id = "RUSTSEC-2026-0592", reason = "needs Url::origin() on untrusted input; url arrives only through refinery, which calls Url::parse on its own config and never origin()" },
     # The fix for the SQLCipher build needs libsqlite3-sys 0.40, and
     # openmls_sqlite_storage 0.3.0 requires rusqlite 0.37. It waits for
-    # openmls_sqlite_storage 0.4.0.
+    # openmls_sqlite_storage 0.4.0 (released 2026-12-22, waits until 2027-01-21).
     { id = "RUSTSEC-2026-0459", reason = "needs a database file written by a less trusted party; the client's file is SQLCipher-keyed and the server's sits in its private data folder" },
-    # curve25519-dalek 5.1.0 fixes this; 4.1.3 arrives through
-    # ed25519-dalek 2 and 5.0.0 through x25519-dalek.
+    # curve25519-dalek 5.1.0 fixes this (released 2026-11-29, waits until
+    # 2026-12-29); 4.1.3 arrives through ed25519-dalek 2 and 5.0.0 through x25519-dalek.
     { id = "RUSTSEC-2026-0620", reason = "needs the AVX-512 backend, which needs a nightly compiler (4.1.3) or AVX-512 build flags (5.0.0); releases build on stable without them, and X25519 math is unaffected" },
 ]
 

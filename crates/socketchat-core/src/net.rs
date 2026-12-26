@@ -330,6 +330,9 @@ pub struct Conn {
     max: u16,
     /// The version agreed with the server.
     protocol: u16,
+    /// Whether this TLS 1.3 connection negotiated a post-quantum key exchange
+    /// (`X25519MLKEM768`).
+    tls_pq: bool,
     pushes: mpsc::UnboundedReceiver<Push>,
     next_id: AtomicU32,
     keys: Mutex<Vec<KeyPair>>,
@@ -342,7 +345,7 @@ async fn open(
     port: u16,
     fpr: [u8; 32],
     version: u16,
-) -> Result<(Link, mpsc::UnboundedReceiver<Push>, u16), NetError> {
+) -> Result<(Link, mpsc::UnboundedReceiver<Push>, u16, bool), NetError> {
     let tcp = TcpStream::connect((host, port))
         .await
         .map_err(|e| NetError::Io(io_reason(&e)))?;
@@ -353,17 +356,15 @@ async fn open(
         heard: heard.clone(),
     };
     let seen = Arc::new(Mutex::new(None));
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|e| NetError::Tls(e.to_string()))?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(Pinned {
-        pin: fpr,
-        seen: seen.clone(),
-    }))
-    .with_no_client_auth();
+    let cfg = rustls::ClientConfig::builder_with_provider(crate::tls_pq::crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| NetError::Tls(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned {
+            pin: fpr,
+            seen: seen.clone(),
+        }))
+        .with_no_client_auth();
     let name = ServerName::try_from("socketchat").expect("static name");
     let tls = match TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await {
         Ok(s) => s,
@@ -374,6 +375,11 @@ async fn open(
             })
         }
     };
+    let tls_pq = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .is_some_and(|g| crate::tls_pq::is_post_quantum(g.name()));
     let (mut rd, mut wr) = tokio::io::split(tls);
 
     let hello = to_frame(&ClientFrame::Hello { version })
@@ -459,6 +465,7 @@ async fn open(
         },
         push_rx,
         agreed,
+        tls_pq,
     ))
 }
 
@@ -472,7 +479,7 @@ async fn open_upto(
     fpr: [u8; 32],
     max: u16,
     limit: Duration,
-) -> Result<(Link, mpsc::UnboundedReceiver<Push>, u16), NetError> {
+) -> Result<(Link, mpsc::UnboundedReceiver<Push>, u16, bool), NetError> {
     let tries = async {
         match open(host, port, fpr, max).await {
             Err(NetError::Version(server)) if (MIN_PROTOCOL_VERSION..max).contains(&server) => {
@@ -530,7 +537,7 @@ impl Conn {
         max: u16,
         limits: Limits,
     ) -> Result<Conn, NetError> {
-        let (link, pushes, protocol) = open_upto(host, port, fpr, max, limits.open).await?;
+        let (link, pushes, protocol, tls_pq) = open_upto(host, port, fpr, max, limits.open).await?;
         Ok(Conn {
             host: host.to_string(),
             port,
@@ -538,11 +545,18 @@ impl Conn {
             link,
             max,
             protocol,
+            tls_pq,
             pushes,
             next_id: AtomicU32::new(1),
             keys: Mutex::new(vec![]),
             limits,
         })
+    }
+
+    /// Whether this connection's TLS 1.3 handshake negotiated post-quantum
+    /// hybrid key exchange (`X25519MLKEM768`).
+    pub fn tls_post_quantum(&self) -> bool {
+        self.tls_pq
     }
 
     /// The limits this connection keeps to.
@@ -748,9 +762,10 @@ impl Conn {
     /// Opens a fresh connection to the same server and signs in again with
     /// every key used before.
     pub async fn reconnect(&mut self) -> Result<(), NetError> {
-        let (link, pushes, protocol) =
+        let (link, pushes, protocol, tls_pq) =
             open_upto(&self.host, self.port, self.fpr, self.max, self.limits.open).await?;
         self.protocol = protocol;
+        self.tls_pq = tls_pq;
         self.link = link;
         self.pushes = pushes;
         let keys: Vec<KeyPair> = self.keys.lock().unwrap().clone();

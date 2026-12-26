@@ -481,7 +481,7 @@ impl Screen {
                         let line = LineView {
                             time: local_time(e.at_unix),
                             sender: String::new(),
-                            text: encryption_text(&e.state, is_dm, others_verified),
+                            text: encryption_text(&e.state, is_dm, others_verified, e.post_quantum),
                             notice: true,
                             mine: false,
                             topic: false,

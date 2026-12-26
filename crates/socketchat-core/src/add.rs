@@ -26,8 +26,56 @@ pub const ADD_TTL_SECS: u64 = 24 * 3600;
 /// Names one request: 16 random bytes the asker picks.
 pub type AskId = [u8; 16];
 
-/// Length of an HPKE public key for X25519.
+/// Length of an HPKE public key for classical X25519 (peers on 0.6.0 to 0.6.2).
 pub const ADD_KEY_LEN: usize = 32;
+
+/// Length of an HPKE public key for hybrid X-Wing (ML-KEM-768 + X25519).
+pub const PQ_ADD_KEY_LEN: usize = 1216;
+
+/// Length of an HPKE encapsulated key for hybrid X-Wing (ML-KEM-768 + X25519).
+pub const PQ_ADD_ENC_LEN: usize = 1120;
+
+/// Which HPKE KEM seals an invite by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddKem {
+    /// Classical X25519 (for interoperability with 0.6.0 to 0.7.0 peers).
+    X25519,
+    /// Post-quantum hybrid X-Wing (ML-KEM-768 + X25519).
+    XWing,
+}
+
+impl AddKem {
+    /// Determines the KEM from a public key's byte length, or `None` if invalid.
+    pub fn from_pk_len(len: usize) -> Option<AddKem> {
+        match len {
+            ADD_KEY_LEN => Some(AddKem::X25519),
+            PQ_ADD_KEY_LEN => Some(AddKem::XWing),
+            _ => None,
+        }
+    }
+
+    pub fn pk_len(self) -> usize {
+        match self {
+            AddKem::X25519 => ADD_KEY_LEN,
+            AddKem::XWing => PQ_ADD_KEY_LEN,
+        }
+    }
+
+    pub fn enc_len(self) -> usize {
+        match self {
+            AddKem::X25519 => ADD_KEY_LEN,
+            AddKem::XWing => PQ_ADD_ENC_LEN,
+        }
+    }
+
+    fn config(self) -> HpkeConfig {
+        let kem = match self {
+            AddKem::X25519 => HpkeKemType::DhKem25519,
+            AddKem::XWing => HpkeKemType::XWingKemDraft6,
+        };
+        HpkeConfig(kem, HpkeKdfType::HkdfSha256, HpkeAeadType::ChaCha20Poly1305)
+    }
+}
 
 /// The largest sealed part an app opens, in bytes.
 pub const MAX_SEALED: usize = 16 * 1024;
@@ -42,29 +90,28 @@ const ANSWER_BLOCK: usize = 4096;
 const INFO_OFFER: &[u8] = b"socketchat/v1/add-offer";
 const INFO_ANSWER: &[u8] = b"socketchat/v1/add-answer";
 
-fn config() -> HpkeConfig {
-    HpkeConfig(
-        HpkeKemType::DhKem25519,
-        HpkeKdfType::HkdfSha256,
-        HpkeAeadType::ChaCha20Poly1305,
-    )
-}
-
 /// An HPKE key pair made for one request.
 pub struct AddKeyPair {
     pub public: Vec<u8>,
     pub private: Zeroizing<Vec<u8>>,
 }
 
-/// A fresh key pair from 32 random bytes.
-pub fn new_key_pair(crypto: &impl OpenMlsCrypto) -> Option<AddKeyPair> {
+/// A fresh key pair for `kem` from 32 random bytes.
+pub fn new_key_pair_for(crypto: &impl OpenMlsCrypto, kem: AddKem) -> Option<AddKeyPair> {
     let mut ikm = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(ikm.as_mut());
-    let kp = crypto.derive_hpke_keypair(config(), ikm.as_ref()).ok()?;
+    let kp = crypto
+        .derive_hpke_keypair(kem.config(), ikm.as_ref())
+        .ok()?;
     Some(AddKeyPair {
         public: kp.public,
         private: Zeroizing::new(kp.private.to_vec()),
     })
+}
+
+/// A fresh X25519 key pair from 32 random bytes.
+pub fn new_key_pair(crypto: &impl OpenMlsCrypto) -> Option<AddKeyPair> {
+    new_key_pair_for(crypto, AddKem::X25519)
 }
 
 /// A sealed part: the HPKE encapsulated key and the ciphertext.
@@ -136,11 +183,9 @@ fn seal(
     cx: &Context,
     plain: &[u8],
 ) -> Option<Sealed> {
-    if pk.len() != ADD_KEY_LEN {
-        return None;
-    }
+    let kem = AddKem::from_pk_len(pk.len())?;
     let aad = bound(cx.via, cx.ask, cx.from, cx.to);
-    let c = crypto.hpke_seal(config(), pk, info, &aad, plain).ok()?;
+    let c = crypto.hpke_seal(kem.config(), pk, info, &aad, plain).ok()?;
     Some(Sealed {
         enc: c.kem_output.as_slice().to_vec(),
         ct: c.ciphertext.as_slice().to_vec(),
@@ -149,12 +194,13 @@ fn seal(
 
 fn open(
     crypto: &impl OpenMlsCrypto,
+    kem: AddKem,
     sk: &[u8],
     info: &[u8],
     cx: &Context,
     s: &Sealed,
 ) -> Option<Zeroizing<Vec<u8>>> {
-    if s.enc.len() != ADD_KEY_LEN || s.ct.len() > MAX_SEALED {
+    if s.enc.len() != kem.enc_len() || s.ct.len() > MAX_SEALED {
         return None;
     }
     let aad = bound(cx.via, cx.ask, cx.from, cx.to);
@@ -163,7 +209,7 @@ fn open(
         ciphertext: VLBytes::new(s.ct.clone()),
     };
     crypto
-        .hpke_open(config(), &c, sk, info, &aad)
+        .hpke_open(kem.config(), &c, sk, info, &aad)
         .ok()
         .map(Zeroizing::new)
 }
@@ -179,16 +225,29 @@ pub fn seal_offer(
     seal(crypto, pk, INFO_OFFER, cx, &padded(offer, OFFER_BLOCK)?)
 }
 
-/// Opens an offer sealed for `sk`, or `None` if it does not open in this
-/// context.
+/// Opens an offer sealed for `sk` under `kem`, or `None` if it does not open
+/// in this context. `kem` must come from the receiver's own key pair, never
+/// from the incoming ciphertext, preventing cross-KEM key confusion.
+pub fn open_offer_with(
+    crypto: &impl OpenMlsCrypto,
+    kem: AddKem,
+    sk: &[u8],
+    cx: &Context,
+    s: &Sealed,
+) -> Option<Offer> {
+    let b = open(crypto, kem, sk, INFO_OFFER, cx, s)?;
+    postcard::take_from_bytes(&b).ok().map(|(o, _)| o)
+}
+
+/// Opens an X25519 offer sealed for `sk`, or `None` if it does not open in
+/// this context.
 pub fn open_offer(
     crypto: &impl OpenMlsCrypto,
     sk: &[u8],
     cx: &Context,
     s: &Sealed,
 ) -> Option<Offer> {
-    let b = open(crypto, sk, INFO_OFFER, cx, s)?;
-    postcard::take_from_bytes(&b).ok().map(|(o, _)| o)
+    open_offer_with(crypto, AddKem::X25519, sk, cx, s)
 }
 
 /// Seals `answer` for the asker whose reply key is `pk`. `cx.from` is the
@@ -202,15 +261,26 @@ pub fn seal_answer(
     seal(crypto, pk, INFO_ANSWER, cx, &padded(answer, ANSWER_BLOCK)?)
 }
 
-/// Opens an answer sealed for `sk`.
+/// Opens an answer sealed for `sk` under `kem`.
+pub fn open_answer_with(
+    crypto: &impl OpenMlsCrypto,
+    kem: AddKem,
+    sk: &[u8],
+    cx: &Context,
+    s: &Sealed,
+) -> Option<Answer> {
+    let b = open(crypto, kem, sk, INFO_ANSWER, cx, s)?;
+    postcard::take_from_bytes(&b).ok().map(|(a, _)| a)
+}
+
+/// Opens an X25519 answer sealed for `sk`.
 pub fn open_answer(
     crypto: &impl OpenMlsCrypto,
     sk: &[u8],
     cx: &Context,
     s: &Sealed,
 ) -> Option<Answer> {
-    let b = open(crypto, sk, INFO_ANSWER, cx, s)?;
-    postcard::take_from_bytes(&b).ok().map(|(a, _)| a)
+    open_answer_with(crypto, AddKem::X25519, sk, cx, s)
 }
 
 /// Whether an app that says it runs `version` knows this kind of invite:
@@ -222,6 +292,16 @@ pub fn knows_add(version: Option<&str>) -> bool {
         return false;
     };
     v > Version::parse("0.5.2").expect("a version")
+}
+
+/// Whether an app that says it runs `version` supports post-quantum X-Wing
+/// HPKE sealing for invites by name (0.7.0 and later).
+pub fn knows_pq_add(version: Option<&str>) -> bool {
+    use crate::update::Version;
+    let Some(v) = version.and_then(Version::parse) else {
+        return false;
+    };
+    v > Version::parse("0.6.2").expect("a version")
 }
 
 /// A random request ID.
@@ -353,5 +433,72 @@ mod tests {
         assert!(knows_add(Some("0.5.3")));
         assert!(knows_add(Some("0.5.3-rc.1")));
         assert!(knows_add(Some("0.6.0")));
+    }
+
+    #[test]
+    fn apps_from_0_7_0_know_pq_add_sealing() {
+        assert!(!knows_pq_add(None));
+        assert!(!knows_pq_add(Some("0.6.0")));
+        assert!(!knows_pq_add(Some("0.6.2")));
+        assert!(knows_pq_add(Some("0.7.0")));
+        assert!(knows_pq_add(Some("0.7.1")));
+        assert!(knows_pq_add(Some("0.8.0")));
+    }
+
+    #[test]
+    fn pq_xwing_sealing_roundtrip_and_cross_kem_rejection() {
+        let c = RustCrypto::default();
+        let kp_pq = new_key_pair_for(&c, AddKem::XWing).unwrap();
+        let kp_cl = new_key_pair_for(&c, AddKem::X25519).unwrap();
+        assert_eq!(kp_pq.public.len(), PQ_ADD_KEY_LEN);
+        assert_eq!(kp_cl.public.len(), ADD_KEY_LEN);
+
+        let (via, ask, a, b) = (GroupId([1; 16]), [2u8; 16], Key([6; 32]), Key([7; 32]));
+        let cx = Context {
+            via: &via,
+            ask: &ask,
+            from: &a,
+            to: &b,
+        };
+
+        let s_offer = seal_offer(&c, &kp_pq.public, &cx, &offer()).unwrap();
+        assert_eq!(s_offer.enc.len(), PQ_ADD_ENC_LEN);
+        assert_eq!(
+            open_offer_with(&c, AddKem::XWing, &kp_pq.private, &cx, &s_offer),
+            Some(offer())
+        );
+        // Cross-KEM rejection: classical sealed ciphertext cannot be opened
+        // against an X-Wing secret key, and X-Wing ciphertext cannot be opened
+        // against an X25519 key.
+        let cl_offer = seal_offer(&c, &kp_cl.public, &cx, &offer()).unwrap();
+        assert_eq!(cl_offer.enc.len(), ADD_KEY_LEN);
+        assert_eq!(
+            open_offer_with(&c, AddKem::XWing, &kp_pq.private, &cx, &cl_offer),
+            None
+        );
+        assert_eq!(
+            open_offer_with(&c, AddKem::X25519, &kp_cl.private, &cx, &s_offer),
+            None
+        );
+        // Tampered ML-KEM ciphertext byte inside enc fails authentication.
+        let mut bad = s_offer.clone();
+        bad.enc[0] ^= 1;
+        assert_eq!(
+            open_offer_with(&c, AddKem::XWing, &kp_pq.private, &cx, &bad),
+            None
+        );
+
+        // Malformed X-Wing public key (all 0xFF fails FIPS 203 ML-KEM modulus check).
+        assert!(seal_offer(&c, &[0xFF; PQ_ADD_KEY_LEN], &cx, &offer()).is_none());
+
+        let ans = Answer {
+            key_packages: vec![42; 3000],
+        };
+        let s_ans = seal_answer(&c, &kp_pq.public, &cx, &ans).unwrap();
+        assert_eq!(s_ans.enc.len(), PQ_ADD_ENC_LEN);
+        assert_eq!(
+            open_answer_with(&c, AddKem::XWing, &kp_pq.private, &cx, &s_ans),
+            Some(ans)
+        );
     }
 }

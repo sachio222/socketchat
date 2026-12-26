@@ -11,7 +11,7 @@ use openmls::ciphersuite::hash_ref::ProposalRef;
 use openmls::messages::group_info::VerifiableGroupInfo;
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
-use openmls_rust_crypto::{MemoryStorage, RustCrypto};
+use openmls_rust_crypto::MemoryStorage;
 use openmls_sqlite_storage::SqliteStorageProvider;
 use openmls_traits::public_storage::PublicStorageProvider as _;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -373,7 +373,7 @@ pub fn create_group(
         return refused("group IDs on this server are 16 random bytes");
     };
     let Ok((pg, _)) = PublicGroup::from_external(
-        &RustCrypto::default(),
+        &state.crypto,
         &MemoryStorage::default(),
         tree,
         vgi,
@@ -422,14 +422,7 @@ pub fn create_group(
     // Stored from the same bytes, checked again: one leaf, so it is quick.
     let storage = Storage::new(&db);
     let stored = parse_new_group(group_info, ratchet_tree).is_ok_and(|(vgi, tree)| {
-        PublicGroup::from_external(
-            &RustCrypto::default(),
-            &storage,
-            tree,
-            vgi,
-            ProposalStore::new(),
-        )
-        .is_ok()
+        PublicGroup::from_external(&state.crypto, &storage, tree, vgi, ProposalStore::new()).is_ok()
     });
     if !stored {
         return Response::Error("could not save the group".into());
@@ -660,7 +653,7 @@ pub fn post(
     let Ok(Some(mut pg)) = PublicGroup::load(&storage, &mls_gid(&group)) else {
         return Response::Error("could not load the group".into());
     };
-    let processed = match pg.process_message(&RustCrypto::default(), pm) {
+    let processed = match pg.process_message(&state.crypto, pm) {
         Ok(p) => p,
         Err(e) => return Response::Refused(format!("the group change did not check out: {e}")),
     };
@@ -791,7 +784,7 @@ fn post_commit(
         std::thread::sleep(delay);
     }
     state.cfg.commit_check_hold.pass();
-    let processed = match pg.process_message(&RustCrypto::default(), pm) {
+    let processed = match pg.process_message(&state.crypto, pm) {
         Ok(p) => p,
         Err(e) => return Response::Refused(format!("the group change did not check out: {e}")),
     };

@@ -602,4 +602,137 @@ pub(crate) mod tests {
         let ext = Extension::Unknown(ADMINS_EXT, UnknownExtension(vec![0, 40, 1, 2]));
         assert!(decode_admins(&ext).is_empty());
     }
+
+    /// Empirically verifies that SUITE (0x004F) actually carries X-Wing
+    /// (ML-KEM-768 + X25519) keys and ciphertexts on the wire for KeyPackages,
+    /// Welcomes, and Post-Compromise Security self-updates, rather than
+    /// classical 32-byte X25519 keys.
+    #[test]
+    fn pq_suite_uses_real_xwing_keys_and_ciphertexts_on_the_wire() {
+        const XWING_PK_LEN: usize = 1216;
+        const X25519_PK_LEN: usize = 32;
+
+        let (p_a, p_b) = (OpenMlsRustCrypto::default(), OpenMlsRustCrypto::default());
+        let (a, b) = (KeyPair::generate(), KeyPair::generate());
+
+        // 1. KeyPackage: verify 1216-byte X-Wing init & leaf encryption keys vs 32-byte X25519.
+        let blob = crate::invite::key_package_blob(&p_b, &b).unwrap();
+        let kp_pq = crate::invite::pick_key_package(&p_a, &blob, SUITE).unwrap();
+        let kp_cl = crate::invite::pick_key_package(&p_a, &blob, FALLBACK_SUITE).unwrap();
+        assert_eq!(kp_pq.hpke_init_key().as_slice().len(), XWING_PK_LEN);
+        // TLS-encoded HpkePublicKey carries a 2-byte varint length prefix for
+        // 1216 bytes (total 1218) vs a 1-byte prefix for 32 bytes (total 33).
+        assert_eq!(
+            kp_pq
+                .leaf_node()
+                .encryption_key()
+                .tls_serialize_detached()
+                .unwrap()
+                .len(),
+            XWING_PK_LEN + 2
+        );
+        assert_eq!(kp_cl.hpke_init_key().as_slice().len(), X25519_PK_LEN);
+        assert_eq!(
+            kp_cl
+                .leaf_node()
+                .encryption_key()
+                .tls_serialize_detached()
+                .unwrap()
+                .len(),
+            X25519_PK_LEN + 1
+        );
+
+        // 2. Welcome: verify PQ Welcome carries ML-KEM-768 + X25519 ciphertexts
+        //    (>= 1120 bytes larger per encapsulated secret than classical 0x0001).
+        let mut ga_pq = new_group(&p_a, &a, SUITE);
+        let mut ga_cl = new_group(&p_a, &a, FALLBACK_SUITE);
+        let (_, welcome_pq, _) = ga_pq.add_members(&p_a, &a, &[kp_pq]).unwrap();
+        ga_pq.merge_pending_commit(&p_a).unwrap();
+        let (_, welcome_cl, _) = ga_cl.add_members(&p_a, &a, &[kp_cl]).unwrap();
+        ga_cl.merge_pending_commit(&p_a).unwrap();
+
+        let w_pq_bytes = welcome_pq.tls_serialize_detached().unwrap();
+        let w_cl_bytes = welcome_cl.tls_serialize_detached().unwrap();
+        // Welcome includes encrypted group secrets (1120-byte X-Wing enc vs 32-byte X25519)
+        // plus ratchet tree with two 1216-byte leaf keys (vs two 32-byte keys).
+        assert!(
+            w_pq_bytes.len() >= w_cl_bytes.len() + 3000,
+            "PQ Welcome ({}) not meaningfully larger than classical ({})",
+            w_pq_bytes.len(),
+            w_cl_bytes.len()
+        );
+
+        let MlsMessageBodyIn::Welcome(w_in) = MlsMessageIn::tls_deserialize_exact(&w_pq_bytes)
+            .unwrap()
+            .extract()
+        else {
+            panic!("not a Welcome")
+        };
+        let mut gb_pq = StagedWelcome::new_from_welcome(&p_b, &group_join_config(), w_in, None)
+            .unwrap()
+            .into_group(&p_b)
+            .unwrap();
+
+        // 3. Self-update (PQ Post-Compromise Security): verify a fresh 1216-byte
+        //    X-Wing leaf key is generated and the Commit carries PQ path secrets.
+        let old_leaf_ek = ga_pq
+            .own_leaf_node()
+            .unwrap()
+            .encryption_key()
+            .tls_serialize_detached()
+            .unwrap();
+        assert_eq!(old_leaf_ek.len(), XWING_PK_LEN + 2);
+
+        let (commit_pq, _, _) = ga_pq
+            .self_update(&p_a, &a, LeafNodeParameters::default())
+            .unwrap()
+            .into_messages();
+        let (commit_cl, _, _) = ga_cl
+            .self_update(&p_a, &a, LeafNodeParameters::default())
+            .unwrap()
+            .into_messages();
+        ga_pq.merge_pending_commit(&p_a).unwrap();
+        ga_cl.merge_pending_commit(&p_a).unwrap();
+
+        let new_leaf_ek = ga_pq
+            .own_leaf_node()
+            .unwrap()
+            .encryption_key()
+            .tls_serialize_detached()
+            .unwrap();
+        assert_eq!(new_leaf_ek.len(), XWING_PK_LEN + 2);
+        assert_ne!(
+            old_leaf_ek, new_leaf_ek,
+            "self_update must rotate X-Wing leaf key"
+        );
+
+        let c_pq_bytes = commit_pq.tls_serialize_detached().unwrap();
+        let c_cl_bytes = commit_cl.tls_serialize_detached().unwrap();
+        // UpdatePath carries a new 1216-byte leaf key, 1216-byte parent key, and
+        // 1120-byte X-Wing ciphertext for Bo.
+        assert!(
+            c_pq_bytes.len() >= c_cl_bytes.len() + 3000,
+            "PQ UpdatePath commit ({}) not meaningfully larger than classical ({})",
+            c_pq_bytes.len(),
+            c_cl_bytes.len()
+        );
+
+        // Bo merges the PQ Commit and reads a post-update message.
+        let pm = MlsMessageIn::tls_deserialize_exact(&c_pq_bytes)
+            .unwrap()
+            .try_into_protocol_message()
+            .unwrap();
+        let ProcessedMessageContent::StagedCommitMessage(sc) =
+            gb_pq.process_message(&p_b, pm).unwrap().into_content()
+        else {
+            panic!("not a commit")
+        };
+        gb_pq.merge_staged_commit(&p_b, *sc).unwrap();
+        assert_eq!(ga_pq.epoch(), gb_pq.epoch());
+        let msg = AppMsg::Text {
+            body: "post-update secret".into(),
+        };
+        let sent = ga_pq.create_message(&p_a, &a, &msg.encode()).unwrap();
+        assert_eq!(open(&p_b, &mut gb_pq, &sent), Some(msg));
+    }
 }

@@ -343,8 +343,14 @@ pub fn encryption_text(
     state: &socketchat_core::client::JoinCheck,
     is_dm: bool,
     others_verified: bool,
+    post_quantum: bool,
 ) -> String {
     use socketchat_core::client::JoinCheck;
+    let pq = if post_quantum {
+        ""
+    } else {
+        " (without post-quantum protection)"
+    };
     let who = match state {
         JoinCheck::Checked if is_dm => " Only the two of you can read this chat.".to_string(),
         JoinCheck::Checked => " Only the people in the People list can read this room.".to_string(),
@@ -358,7 +364,7 @@ pub fn encryption_text(
         JoinCheck::Unchecked => String::new(),
     };
     format!(
-        "End-to-end encrypted.{who} The server passes messages along but cannot read them. /details says what it can see."
+        "End-to-end encrypted{pq}.{who} The server passes messages along but cannot read them. /details says what it can see."
     )
 }
 
@@ -422,7 +428,7 @@ pub fn encryption_lines(post_quantum: bool) -> [&'static str; 4] {
     [
         "Encryption: end-to-end, MLS (RFC 9420)",
         if post_quantum {
-            "Post-quantum: yes for messages and files (ML-KEM-768 + X25519). Signatures and the link to the server are not post-quantum yet."
+            "Post-quantum: yes for messages and files (ML-KEM-768 + X25519). The server link uses ML-KEM-768 + X25519 when the server supports it. Signatures are not post-quantum yet."
         } else {
             "Post-quantum: no. This room uses the standard suite (0x0001)."
         },

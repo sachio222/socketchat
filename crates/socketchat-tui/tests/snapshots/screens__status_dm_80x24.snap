@@ -16,13 +16,13 @@ expression: s
 │ │Has a topic: yes                                                          │ │
 │ │Encryption: end-to-end, MLS (RFC 9420)                                    │ │
 │ │Suite: MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519 (0x004F)           │ │
-│ │Post-quantum: yes for messages and files (ML-KEM-768 + X25519). Signatures│ │
-│ │and the link to the server are not post-quantum yet.                      │ │
+│ │Post-quantum: yes for messages and files (ML-KEM-768 + X25519). The server│ │
+│ │link uses ML-KEM-768 + X25519 when the server supports it. Signatures are │ │
+│ │not post-quantum yet.                                                     │ │
 │ │                                                                          │ │
 │ │App                                                                       │ │
-│ │Version: 0.7.0                                                            │ │
-└─│Update check: on, once a day. Last checked 2026-10-19 at 12:00. The newest│─┘
-┌─│release then was 0.5.2.                                                   │─┐
+└─│Version: 0.7.0                                                            │─┘
+┌─│Update check: on, once a day. Last checked 2026-10-19 at 12:00. The newest│─┐
 │ │↓ more                                                                    │s│
 └─└────────────────────────────────────────────────────────────────[ Close ]─┘─┘
 Esc close                                                       socketchat 0.7.0

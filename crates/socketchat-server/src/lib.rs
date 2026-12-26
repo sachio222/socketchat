@@ -203,6 +203,9 @@ pub(crate) struct State {
     pub rules: rules::Rules,
     /// How fast each member has posted in each room.
     pub limiter: rules::Limiter,
+    /// Shared OpenMLS crypto provider so commit/proposal checks avoid
+    /// re-seeding a fresh CSPRNG on every request.
+    pub crypto: openmls_rust_crypto::RustCrypto,
     /// When the server started, for the pace limit's clock.
     started: std::time::Instant,
 }
@@ -293,6 +296,7 @@ impl Server {
             stored: Default::default(),
             rules: Default::default(),
             limiter: Default::default(),
+            crypto: openmls_rust_crypto::RustCrypto::default(),
             started: std::time::Instant::now(),
         });
         let (stop, stop_rx) = watch::channel(false);

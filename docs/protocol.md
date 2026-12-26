@@ -4,7 +4,7 @@ This document describes what Socketchat v4.0 sends between app and server, for c
 
 ## Connection and framing
 
-- TCP with TLS 1.3, default port 7444. The server presents a self-signed certificate; the app accepts it only if its SHA-256 matches the fingerprint in the invite link.
+- TCP with TLS 1.3, default port 7444, preferring hybrid post-quantum `X25519MLKEM768` (`0x11EC`, `draft-ietf-tls-ecdhe-mlkem`) with 1-RTT fallback to classical `X25519` for older peers. The server presents a self-signed certificate; the app accepts it only if its SHA-256 matches the fingerprint in the invite link.
 - Every frame is a 4-byte big-endian length followed by that many bytes of body. A body over 1 MiB (1,048,576 bytes) closes the connection.
 - Bodies are encoded with postcard, a compact binary serde format. The app sends `ClientFrame` values; the server sends `ServerFrame` values.
 - MLS messages, Welcomes and KeyPackages ride inside frames as opaque bytes in their standard TLS encoding.
@@ -243,7 +243,7 @@ Apps take a `Topic` only from a sender who is in the room and may set the topic 
 
 An app takes `AddKey` and `AddAnswer` only from the member its own `AddAsk` went to, and `AddOffer` only from the member who sent the `AddAsk` it answered, each for the invite `ask` names, at the step that invite has reached. An invite is open for 24 hours from the inviter's `AddAsk` and from the invited member's first sight of it, and ends early once either person is no longer in room A. The invited member's app drops an ask whose offer has not come by `offer_by`: 10 minutes after the ask arrived, plus twice room A's slow mode. Each side forgets an invite once it is answered, so an invite works once, and the token works once on the server. There is no message for declining: an invite nobody joins runs out.
 
-**Sealing.** HPKE (RFC 9180) in base mode with DHKEM(X25519, HKDF-SHA256) (0x0020), HKDF-SHA256 (0x0001) and ChaCha20Poly1305 (0x0003), single-shot. Each key pair comes from 32 random bytes through HPKE's DeriveKeyPair and serves one invite.
+**Sealing.** HPKE (RFC 9180) in base mode with HKDF-SHA256 (0x0001) and ChaCha20Poly1305 (0x0003), single-shot. For peers running 0.7.0 or later, the KEM is hybrid post-quantum X-Wing (`0x647a`, ML-KEM-768 + X25519: 1,216-byte public keys and 1,120-byte `enc`); for peers on 0.6.0 to 0.6.2, the KEM is DHKEM(X25519, HKDF-SHA256) (`0x0020`, 32-byte public keys and `enc`). Each side opens a sealed part only under the KEM of its own key pair and refuses mismatched key lengths, preventing downgrade or cross-KEM confusion. Each key pair comes from 32 random bytes through HPKE's DeriveKeyPair and serves one invite.
 
 - **Info:** `socketchat/v1/add-offer` for an offer, `socketchat/v1/add-answer` for an answer.
 - **Associated data:** room A's group ID (16) ‖ `ask` (16) ‖ the sender's group key in room A (32) ‖ the recipient's group key in room A (32).

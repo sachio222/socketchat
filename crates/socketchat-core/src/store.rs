@@ -454,7 +454,8 @@ fn derive_key(passphrase: &str, kdf: &Kdf) -> Result<Zeroizing<[u8; 32]>, CoreEr
 fn open_keyed(path: &Path, key: &[u8; 32]) -> Result<Connection, CoreError> {
     let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA cipher_log_level = NONE;")?;
-    let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex(key)));
+    let key_hex = Zeroizing::new(hex(key));
+    let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", *key_hex));
     conn.execute_batch(&pragma)?;
     // Deleted rows are overwritten, not just marked free. SQLCipher does
     // this already when a key is set; saying so keeps it on regardless.

@@ -53,17 +53,17 @@ pub fn fingerprint(dir: &Path) -> Result<[u8; 32], ServerError> {
     Ok(Sha256::digest(der).into())
 }
 
-/// A TLS 1.3 acceptor for the stored certificate.
+/// A TLS 1.3 acceptor for the stored certificate. Prefers hybrid post-quantum
+/// `X25519MLKEM768` and falls back to classical groups for older apps.
 pub fn acceptor(dir: &Path) -> Result<TlsAcceptor, ServerError> {
     let cert = CertificateDer::from(std::fs::read(dir.join(CERT_FILE))?);
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(dir.join(KEY_FILE))?));
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|e| ServerError::Tls(e.to_string()))?
-    .with_no_client_auth()
-    .with_single_cert(vec![cert], key)
-    .map_err(|e| ServerError::Tls(e.to_string()))?;
+    let cfg =
+        rustls::ServerConfig::builder_with_provider(socketchat_core::tls_pq::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| ServerError::Tls(e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(|e| ServerError::Tls(e.to_string()))?;
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }

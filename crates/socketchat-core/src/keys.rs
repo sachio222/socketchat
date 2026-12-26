@@ -16,7 +16,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use socketchat_proto::Token;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use socketchat_proto::msg::{GroupId, Key, Sig};
 
@@ -47,7 +47,7 @@ impl std::fmt::Debug for KeyPair {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct RawSeed([u8; 32]);
 
 impl Serialize for KeyPair {
@@ -58,9 +58,9 @@ impl Serialize for KeyPair {
 
 impl<'de> Deserialize<'de> for KeyPair {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let RawSeed(seed) = RawSeed::deserialize(d)?;
+        let seed = RawSeed::deserialize(d)?;
         Ok(KeyPair {
-            sk: SigningKey::from_bytes(&seed),
+            sk: SigningKey::from_bytes(&seed.0),
         })
     }
 }
@@ -144,15 +144,18 @@ pub fn fingerprint_text(f: &[u8; 32]) -> String {
 /// (version 1) builds them: SHA-512 iterated 5,200 times, then six 5-digit
 /// groups.
 fn safety_half(key: &Key) -> String {
-    let mut hash = Vec::with_capacity(66);
-    hash.extend_from_slice(&0u16.to_be_bytes());
-    hash.extend_from_slice(&key.0);
-    hash.extend_from_slice(&key.0);
-    for _ in 0..5200 {
+    let mut init = [0u8; 66];
+    init[2..34].copy_from_slice(&key.0);
+    init[34..66].copy_from_slice(&key.0);
+    let mut d = Sha512::new();
+    d.update(init);
+    d.update(key.0);
+    let mut hash: [u8; 64] = d.finalize().into();
+    for _ in 1..5200 {
         let mut d = Sha512::new();
-        d.update(&hash);
+        d.update(hash);
         d.update(key.0);
-        hash = d.finalize().to_vec();
+        hash = d.finalize().into();
     }
     hash[..30]
         .chunks(5)
@@ -312,10 +315,10 @@ const INVITE_SIGN: &[u8] = b"socketchat/v1/invite-sign";
 /// Labels the key a joiner proves they hold the link with.
 const INVITE_PROOF: &[u8] = b"socketchat/v1/invite-proof";
 
-fn derive(secret: &[u8; 32], label: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
+fn derive(secret: &[u8; 32], label: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, secret)
-        .expand(label, &mut key)
+        .expand(label, key.as_mut())
         .expect("32 bytes is a valid HKDF-SHA256 output length");
     key
 }
@@ -324,7 +327,7 @@ fn derive(secret: &[u8; 32], label: &[u8]) -> [u8; 32] {
 /// secret, no salt, info `socketchat/v1/voucher-seal`. Members get this
 /// key, never the secret, so any admin can complete a join.
 pub fn voucher_seal_key(secret: &[u8; 32]) -> [u8; 32] {
-    derive(secret, VOUCHER_SEAL)
+    *derive(secret, VOUCHER_SEAL)
 }
 
 /// The key a joiner signs their join request with: an Ed25519 key whose
@@ -333,7 +336,7 @@ pub fn voucher_seal_key(secret: &[u8; 32]) -> [u8; 32] {
 /// can check a request but cannot make one, and cannot make the
 /// [`invite_proof`] that only the link's holder can make either.
 pub fn invite_signing_key(secret: &[u8; 32]) -> KeyPair {
-    let seed = Zeroizing::new(derive(secret, INVITE_SIGN));
+    let seed = derive(secret, INVITE_SIGN);
     KeyPair::from_seed(&seed)
 }
 
@@ -409,8 +412,8 @@ pub fn open_voucher(seal_key: &[u8; 32], sealed: &[u8]) -> Option<Voucher> {
 type HmacSha256 = Hmac<Sha256>;
 
 fn proof_mac(secret: &[u8; 32], group: &GroupId, group_key: &Key) -> HmacSha256 {
-    let mut m =
-        HmacSha256::new_from_slice(&derive(secret, INVITE_PROOF)).expect("any key length works");
+    let key = derive(secret, INVITE_PROOF);
+    let mut m = HmacSha256::new_from_slice(&*key).expect("any key length works");
     m.update(&group.0);
     m.update(&group_key.0);
     m

@@ -1116,7 +1116,9 @@ async fn a_key_that_cannot_seal_ends_the_invite_once() {
         &AppMsg::AddKey {
             to: ak,
             ask,
-            key: vec![0; 32],
+            // An all-zero X25519 public key (Bo is on 0.5.3 in setup()) fails
+            // when Ada tries to seal the offer.
+            key: vec![0u8; 32],
             offer_by: socketchat_core::now_unix() + 3600,
         },
     )

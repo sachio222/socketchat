@@ -39,8 +39,13 @@ chacha20poly1305 = { version = "0.10", features = ["stream"] }
 zeroize = "1"
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "=1.53.1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "signal"] }
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "logging"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "signal"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "logging"] }
+# Already in the dependency graph via openmls_rust_crypto; declaring them here
+# turns on zeroize for ML-KEM-768 and X-Wing secret keys and randomness, and
+# exposes FIPS 203 ML-KEM-768 for hybrid post-quantum TLS 1.3 (X25519MLKEM768).
+ml-kem = { version = "=0.3.2", default-features = false, features = ["hazmat", "zeroize"] }
+x-wing = { version = "=0.1.0", default-features = false, features = ["zeroize"] }
 tokio-rustls = { version = "=0.26.5", default-features = false, features = ["ring"] }
 # The update check trusts the certificate authorities the system trusts.
 rustls-native-certs = "=0.8.4"

@@ -726,11 +726,29 @@ async fn handle(state: &Arc<State>, cs: &mut ConnState, req: Request) -> Respons
             let (state, cs) = (state.clone(), cs.clone());
             blocking(move || invites::pending(&state, &cs, group, after)).await
         }
-        Request::FileBegin { group, size } => files::begin(state, cs, group, size),
-        Request::FileChunk { file, index, data } => files::chunk(state, cs, file, index, &data),
-        Request::FileEnd { file } => files::end(state, cs, file),
-        Request::FileGet { file, index } => files::get(state, cs, file, index),
-        Request::FileDone { file } => files::done(state, cs, file),
+        // File requests perform filesystem I/O (chunk reads/writes and
+        // directory cleanup) and run off the async worker threads so large
+        // transfers never stall other connections.
+        Request::FileBegin { group, size } => {
+            let (state, cs) = (state.clone(), cs.clone());
+            blocking(move || files::begin(&state, &cs, group, size)).await
+        }
+        Request::FileChunk { file, index, data } => {
+            let (state, cs) = (state.clone(), cs.clone());
+            blocking(move || files::chunk(&state, &cs, file, index, &data)).await
+        }
+        Request::FileEnd { file } => {
+            let (state, cs) = (state.clone(), cs.clone());
+            blocking(move || files::end(&state, &cs, file)).await
+        }
+        Request::FileGet { file, index } => {
+            let (state, cs) = (state.clone(), cs.clone());
+            blocking(move || files::get(&state, &cs, file, index)).await
+        }
+        Request::FileDone { file } => {
+            let (state, cs) = (state.clone(), cs.clone());
+            blocking(move || files::done(&state, &cs, file)).await
+        }
         Request::ListInvites { server_tokens } => groups::list_invites(state, cs, &server_tokens),
         Request::CancelInvite { token } => groups::cancel_invite(state, cs, token),
         Request::GroupCreated { group } => groups::group_created(state, cs, group),
