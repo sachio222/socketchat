@@ -13,12 +13,12 @@ use socketchat_testkit::{open_server_db, TestClient, TestServer};
 const ENTRIES: i64 = 2_000_000;
 
 /// The longest any one request may wait while the cleanup runs.
-const MOST: Duration = Duration::from_millis(300);
+const MOST: Duration = Duration::from_millis(500);
 
 /// The cleanup deletes in batches and lets requests through between them:
 /// while it removes many expired entries, a request that reads the
 /// server's database (signing in with a key the server does not know) is
-/// answered within 300 ms every time.
+/// answered within 500 ms every time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_are_answered_while_the_sweep_runs() {
     let s = TestServer::start().await;

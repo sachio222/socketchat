@@ -15,7 +15,7 @@ const STALE_MAILBOX_SECS: u64 = JOIN_WAIT_SECS;
 /// Rows deleted under one hold of the database lock. Requests that need
 /// the database wait at most one batch, a few milliseconds, instead of the
 /// whole sweep.
-const BATCH: usize = 250;
+const BATCH: usize = 500;
 
 /// The pause after each batch. The database lock is not fair: a thread
 /// that lets it go and takes it again at once can keep a waiting request
