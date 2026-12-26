@@ -123,7 +123,7 @@ pub fn open(data_dir: &Path) -> Result<Connection, ServerError> {
     crate::perms::touch_private(&data_dir.join(DB_FILE))?;
     let mut conn = Connection::open(data_dir.join(DB_FILE))?;
     conn.execute_batch(
-        "PRAGMA cipher_log_level = NONE; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA journal_size_limit = 0;",
+        "PRAGMA cipher_log_level = NONE; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA journal_size_limit = 0; PRAGMA wal_autocheckpoint = 200;",
     )?;
     // Overwrite deleted rows and cleared fields with zeros, so they do not
     // linger in free pages for anyone who copies the file.

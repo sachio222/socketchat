@@ -187,9 +187,13 @@ async fn status_says_how_the_connection_stands_without_reconnecting() {
     stop(&s).await;
     a.sync().await.unwrap();
     let server = a.status(Some(g)).await.server.unwrap();
-    assert_eq!(
-        server.link,
-        Link::Unreachable("connection refused".into()),
+    assert!(
+        matches!(
+            &server.link,
+            Link::Unreachable(w)
+                if w == "connection refused"
+                    || (cfg!(windows) && w == "it took too long to answer")
+        ),
         "{server:?}"
     );
     assert_eq!(server.members_invite, None);

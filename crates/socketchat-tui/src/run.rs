@@ -2361,7 +2361,8 @@ mod tests {
     async fn a_held_text_lost_before_a_new_send_gives_the_new_words_back() {
         let srv = socketchat_testkit::TestServer::start_with(|c| {
             c.rate_burst_messages = 1;
-            c.rate_seconds_per_message = 1;
+            // Admin gets 10x pace: 10-message burst, 1 message/s refill (1 s wait).
+            c.rate_seconds_per_message = 10;
         })
         .await;
         let proxy = socketchat_testkit::CutProxy::start(srv.addr()).await;
@@ -2410,7 +2411,7 @@ mod tests {
     async fn a_new_send_lost_after_a_held_text_ended_keeps_its_words_out() {
         let srv = socketchat_testkit::TestServer::start_with(|c| {
             c.rate_burst_messages = 1;
-            c.rate_seconds_per_message = 1;
+            c.rate_seconds_per_message = 10;
         })
         .await;
         let proxy = socketchat_testkit::CutProxy::start(srv.addr()).await;
@@ -2472,7 +2473,7 @@ mod tests {
     async fn a_new_text_stopped_behind_two_held_texts_keeps_both_words() {
         let srv = socketchat_testkit::TestServer::start_with(|c| {
             c.rate_burst_messages = 1;
-            c.rate_seconds_per_message = 1;
+            c.rate_seconds_per_message = 10;
         })
         .await;
         let proxy = socketchat_testkit::CutProxy::start(srv.addr()).await;
@@ -4444,28 +4445,36 @@ mod tests {
             ]
         );
 
-        // The first server stops: errors name it.
+        // The first server stops: errors name it. On Windows, a closed
+        // loopback port retries SYNs for ~2 s and can hit QUICK_OPEN before
+        // returning WSAECONNREFUSED.
         s1.handle.shutdown();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         ada.client.test_drop_connections();
         let open = ada.app.selected.unwrap();
         ada.act(Action::Send(open, "anyone?".into())).await;
-        assert_eq!(
-            ada.app.status.as_deref(),
-            Some(
-                format!(
-                    "Could not reach {n1}: connection refused. Type /servers to see your servers."
+        let status = ada.app.status.as_deref().unwrap_or("");
+        let reason = if status
+            == format!("Could not reach {n1}: connection refused. Type /servers to see your servers.")
+        {
+            "connection refused"
+        } else if cfg!(windows)
+            && status
+                == format!(
+                    "Could not reach {n1}: it took too long to answer. Type /servers to see your servers."
                 )
-                .as_str()
-            )
-        );
+        {
+            "it took too long to answer"
+        } else {
+            panic!("unexpected status: {status:?}");
+        };
         ada.act(Action::Command(Command::Servers)).await;
         let Some(Modal::Servers { rows, .. }) = ada.app.modal.take() else {
             panic!("no list: {:?}", ada.app.status);
         };
         assert_eq!(
             rows[0],
-            format!("1. {n1}: 2 rooms, could not reach: connection refused (new rooms go here)")
+            format!("1. {n1}: 2 rooms, could not reach: {reason} (new rooms go here)")
         );
 
         // Forgetting it asks first, then deletes its rooms here.

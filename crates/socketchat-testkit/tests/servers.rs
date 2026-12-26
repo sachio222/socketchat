@@ -78,12 +78,21 @@ async fn each_server_says_whether_it_is_connected() {
     a.test_drop_connections();
     a.sync().await.unwrap();
     let rows = a.servers(None);
-    assert_eq!(
-        rows[0].state,
-        ServerState::Unreachable("connection refused".into()),
-        "{rows:?}"
-    );
+    assert_dead_state(&rows[0].state);
     assert_eq!(rows[1].state, ServerState::Connected, "{rows:?}");
+}
+
+/// On Unix a stopped loopback port refuses at once; on Windows Winsock
+/// retries SYNs for ~2 s and can hit `QUICK_OPEN` first.
+fn is_dead_reason(why: &str) -> bool {
+    why == "connection refused" || (cfg!(windows) && why == "it took too long to answer")
+}
+
+fn assert_dead_state(state: &ServerState) {
+    assert!(
+        matches!(state, ServerState::Unreachable(w) if is_dead_reason(w)),
+        "{state:?}"
+    );
 }
 
 #[tokio::test]
@@ -93,14 +102,13 @@ async fn a_dead_server_is_named_in_the_error() {
     let g = a.create_group("Old crew").await.unwrap();
     stop(&s1).await;
     let mut a = a.reopen().await;
-    let e = a.send_text(g, "hello?").await.unwrap_err();
-    assert_eq!(
-        e.to_string(),
-        format!(
-            "Could not reach 127.0.0.1:{}: connection refused.",
-            s1.addr().port()
-        )
-    );
+    let e = a.send_text(g, "hello?").await.unwrap_err().to_string();
+    let prefix = format!("Could not reach 127.0.0.1:{}: ", s1.addr().port());
+    let reason = e
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix('.'))
+        .unwrap_or_else(|| panic!("unexpected error: {e}"));
+    assert!(is_dead_reason(reason), "unexpected error: {e}");
 }
 
 #[tokio::test]
@@ -365,10 +373,7 @@ async fn a_dead_server_is_skipped_then_dialled_and_adopted() {
     let tried = a.dial(one).expect("a known server").await;
     assert_eq!(tried.server_id(), one);
     assert!(a.adopt(tried).await.is_err(), "the server is down");
-    assert_eq!(
-        a.servers(None)[0].state,
-        ServerState::Unreachable("connection refused".into())
-    );
+    assert_dead_state(&a.servers(None)[0].state);
     s1.restart().await;
     let tried = a.dial(one).expect("a known server").await;
     a.adopt(tried).await.unwrap();

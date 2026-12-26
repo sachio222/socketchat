@@ -547,7 +547,7 @@ fn pipe_reports_a_lost_server_when_a_command_finds_it_first() {
     stop_server(&mut s);
     // At once, before anything else could have noticed.
     p.send(r#"{"op":"send","id":"x","group":"demo","text":"into the void"}"#);
-    let end = Instant::now() + Duration::from_secs(2);
+    let end = Instant::now() + Duration::from_secs(5);
     let (mut saw_disconnect, mut saw_answer) = (false, false);
     while !(saw_disconnect && saw_answer) {
         let left = end.saturating_duration_since(Instant::now());
