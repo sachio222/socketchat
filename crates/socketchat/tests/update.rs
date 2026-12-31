@@ -216,6 +216,14 @@ fn copy_program(dir: &Path, rel: &str) -> PathBuf {
     let to = dir.join(rel);
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
     std::fs::copy(BIN, &to).unwrap();
+    // Linux refuses to start a file that is open for writing. A process
+    // another test starts during the copy holds it open for a moment.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Err(e) = Command::new(&to).arg("--version").output() {
+        let busy = e.kind() == std::io::ErrorKind::ExecutableFileBusy;
+        assert!(busy && std::time::Instant::now() < end, "{e}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     to
 }
 

@@ -12,13 +12,19 @@ use socketchat_testkit::{open_server_db, TestClient, TestServer};
 /// Expired log entries the test puts in one room.
 const ENTRIES: i64 = 2_000_000;
 
-/// The longest any one request may wait while the cleanup runs.
-const MOST: Duration = Duration::from_millis(500);
+/// No request may wait longer than this part of the cleanup. A share holds
+/// on slow computers and fast ones alike: with the batches and the pause
+/// after each, the slowest request waited 0.1 to 1.1 percent of the
+/// cleanup; without the pause 10 to 22 percent; without batches all of it.
+const SHARE: u32 = 30;
+
+/// An app gives up on a server that says nothing for this long.
+const QUIET: Duration = Duration::from_secs(2);
 
 /// The cleanup deletes in batches and lets requests through between them:
 /// while it removes many expired entries, a request that reads the
 /// server's database (signing in with a key the server does not know) is
-/// answered within 500 ms every time.
+/// answered every time within a small part of the cleanup's own time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_are_answered_while_the_sweep_runs() {
     let s = TestServer::start().await;
@@ -87,9 +93,13 @@ async fn requests_are_answered_while_the_sweep_runs() {
     );
     assert_eq!(left, 0, "the sweep left expired entries");
     assert!(
-        took > MOST * 3,
+        took > Duration::from_millis(1500),
         "the sweep was too quick to show anything: {took:?}"
     );
     assert!(wrong.is_empty(), "{wrong:?}");
-    assert!(most < MOST, "a request waited {most:?} while the sweep ran");
+    let limit = QUIET.min(took / SHARE);
+    assert!(
+        most < limit,
+        "a request waited {most:?} while the sweep ran, longer than {limit:?}"
+    );
 }

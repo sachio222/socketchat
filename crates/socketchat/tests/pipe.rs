@@ -85,6 +85,7 @@ impl PipeProc {
 
     /// The next line the pipe printed, as JSON. Panics when none comes in
     /// time, or when what came is not one JSON object.
+    #[track_caller]
     fn next_event(&mut self, within: Duration) -> serde_json::Value {
         match self.lines.recv_timeout(within) {
             Ok(line) => {
@@ -100,6 +101,7 @@ impl PipeProc {
 
     /// The next event whose `ev` is `ev`, skipping others, within `within`
     /// of this call.
+    #[track_caller]
     fn wait_for(&mut self, ev: &str, within: Duration) -> serde_json::Value {
         let end = Instant::now() + within;
         loop {
@@ -112,6 +114,7 @@ impl PipeProc {
     }
 
     /// How the process ended; panics when it is still running after `within`.
+    #[track_caller]
     fn exit(&mut self, within: Duration) -> ExitStatus {
         let end = Instant::now() + within;
         loop {
@@ -378,6 +381,7 @@ fn pipe_finishes_a_send_when_stdin_closes_then_exits_zero() {
 
 /// Sends texts m1, m2, ... to Demo until the room holds one back, and
 /// gives its id, read from the `held` event that says so at once.
+#[track_caller]
 fn send_until_held(p: &mut PipeProc) -> String {
     for n in 1..=10 {
         let id = n.to_string();
@@ -1599,6 +1603,7 @@ fn pipe_deletes_a_room_that_ends_while_it_runs() {
 }
 
 /// The answer with `id`, skipping other events, within `within`.
+#[track_caller]
 fn answer_to(p: &mut PipeProc, id: &str, within: Duration) -> serde_json::Value {
     let end = Instant::now() + within;
     loop {
