@@ -668,7 +668,7 @@ mod tests {
         let mut cfg = socketchat_server::Config::load(data.path()).unwrap();
         cfg.listen = "127.0.0.1:0".parse().unwrap();
         cfg.rate_burst_messages = 1;
-        cfg.rate_seconds_per_message = 1;
+        cfg.rate_seconds_per_message = 10;
         let server = socketchat_server::Server::start(cfg.clone()).await.unwrap();
         cfg.listen = server.addr;
         cfg.save().unwrap();
@@ -679,16 +679,20 @@ mod tests {
             .unwrap();
         c.join(&link).await.unwrap();
         let g = c.create_group("Demo").await.unwrap();
-        // An admin gets ten times a member's pace: a burst of ten.
-        let mut held = false;
+        // An admin gets ten times a member's pace: a burst of ten, then one
+        // a second, which a slow computer still sends faster than.
+        let mut held = None;
         for n in 0..30 {
-            if let SendOutcome::Held { .. } = c.send_text(g, &format!("m{n}")).await.unwrap() {
-                held = true;
+            if let SendOutcome::Held { wait_secs } = c.send_text(g, &format!("m{n}")).await.unwrap()
+            {
+                held = Some(wait_secs);
                 break;
             }
         }
-        assert!(held, "the server never held a text");
+        let wait = held.expect("the server never held a text");
         c.test_fail_rounds_on(g);
+        // Past due from here on.
+        tokio::time::sleep(Duration::from_secs(wait + 1)).await;
         let mut roster = Roster::of(&c);
         let started = std::time::Instant::now();
         let mut syncs = 0;
