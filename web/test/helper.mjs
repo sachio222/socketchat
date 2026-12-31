@@ -86,6 +86,9 @@ await w.finish(async () => {
     await offers(cust, 2);
     same((await guide(cust)).slice(1), [`me: ${ODD}`, 'helper: Gold that\'s 75% pure.']);
     same(await options(cust), [SIZE, PERSON]);
+    // Two short choices would fit side by side, but a row holds one: a choice
+    // that shares a row by chance is easy to miss.
+    same(await cust.run(`(()=>{const [a,b]=[...${ROOT}.querySelectorAll('.opts button')].map(e=>e.getBoundingClientRect());return [a.width+b.width<340,b.top-a.bottom>=6,Math.round(b.right-a.right)]})()`), [true, true, 0]);
     await look(cust, 'h4-answer');
     if (b.can.frames) same(b.sent.length, sent);
     await go(owner, 'chats');
@@ -138,6 +141,29 @@ await w.finish(async () => {
     same(await options(p), []);
     await look(p, 'h8-phone-real');
     await p.close();
+  });
+
+  await w.step('after a long answer the choices show without scrolling, or the answer starts at the top', async () => {
+    const line = w.line;
+    const ask = ['What does it cost?', 'Can I return it?', 'Do you ship abroad?', 'Are you open today?'];
+    try {
+      for (const [n, words, all] of [[1, 34, true], [2, 45, true], [3, 95, false]]) {
+        const items = ask.map((q) => [q, `${'word '.repeat(words).trim()}.`]);
+        w.line = plain.replace(' data-chat=', ` data-helper='${JSON.stringify(items)}' data-chat=`);
+        const p = await visit(await b.context(), `long ${n}`);
+        await openChat(p);
+        await offers(p, 5);
+        await pick(p, ask[0]);
+        await offers(p, 4);
+        await sleep(300);
+        const seen = await p.run(`(()=>{const r=${ROOT};const at=(e)=>e.getBoundingClientRect();const v=at(r.querySelector('.msgs'));return {person:at([...r.querySelectorAll('.opts button')].at(-1)).bottom+8<=v.bottom,answer:at([...r.querySelectorAll('.said .m')].at(-1)).top>=v.top+8}})()`);
+        same([n, seen], [n, { person: all, answer: true }]);
+        await look(p, `h11-long-${n}`);
+        await p.close();
+      }
+    } finally {
+      w.line = line;
+    }
   });
 
   await w.step('erasing ends the chat, and nothing talks until the customer starts a new one', async () => {

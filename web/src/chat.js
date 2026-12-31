@@ -63,7 +63,16 @@ function makeHelper(list) {
   let timer;
   let finish;
 
-  const follow = (e) => (scroll.scrollTop += e.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 18);
+  /**
+   * Puts the picked question at the top. When its answer is long, it scrolls
+   * on to show the choices below, but never past the start of the answer.
+   */
+  const follow = (q, answer) => {
+    // Its place in the layout, because a new message is still growing in.
+    const from = (e) => e.offsetTop - scroll.offsetTop - scroll.scrollTop - 14;
+    const end = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop;
+    scroll.scrollTop += answer ? Math.max(from(q), Math.min(from(answer), end)) : from(q);
+  };
   const offer = () => opts.replaceChildren(...left.map((x) =>
     el('button', { type: 'button', class: x[0] === PERSON ? 'opt person' : 'opt', onclick: () => pick(x) }, x[0])));
   const speak = (text, from) => {
@@ -72,9 +81,10 @@ function makeHelper(list) {
       clearTimeout(timer);
       finish = null;
       showTyping(dots, '');
-      said.append(el('div', { class: 'm them' }, text));
+      const m = el('div', { class: 'm them' }, text);
+      said.append(m);
       if (state === 'on') offer();
-      if (from) follow(from);
+      if (from) follow(from, m);
     };
     timer = setTimeout(() => finish(), Math.min(1800, 700 + text.length * 8));
   };
