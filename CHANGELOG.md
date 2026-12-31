@@ -8,6 +8,10 @@ Each release of socketchat has a section here. Version numbers follow [Semantic 
 
 - **Private chat for your website**: paste one line into your site, and visitors can write to you in an end-to-end encrypted chat that your own server cannot read. You answer from an inbox in your browser, on as many as 8 devices. Chats erase themselves from the visitor's browser, because people often share a computer with the person they buy for. An automatic helper can answer common questions before a visitor writes to you. It is a separate program, `socketchat-web`, built from source; the `socketchat` app and its releases do not contain it. [docs/website-chat.md](docs/website-chat.md) shows how to run it.
 
+### Fixed
+
+- `socketchat pipe` announces a new room by its name. When the join arrived a moment before the room's name, `pipe` announced the room as "a chat" and a program that used that name in a command got `no-such-group`. It now waits for the name, for at most 2 seconds.
+
 ## 0.7.0 - 2026-12-26
 
 This release adds post-quantum hybrid TLS 1.3 (`X25519MLKEM768`), post-quantum X-Wing sealing for invites by name, `socketchat pipe` for programs such as web pages or scripts, non-blocking server file I/O and hourly cleanup, and a 2-second stall limit so one slow or silent server no longer holds up your other rooms.

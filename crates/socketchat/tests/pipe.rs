@@ -1739,6 +1739,96 @@ fn pipe_reports_a_new_room_and_its_changes() {
     assert_eq!(m["group"], "Readers", "{m}");
 }
 
+/// Bo's pipe, in a room his app was let into and whose name never came:
+/// Ada's app stopped before it sent the name.
+fn pipe_in_a_room_without_its_name() -> (Server, tempfile::TempDir, PipeProc) {
+    let (s, home, ada) = ada_on_server();
+    let o = run(&ada, &["new", "Book club"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&ada, &["invite", "--group", "Book club"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let link = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let bo = home.path().join("bo");
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    let mut p = PipeProc::start(&bo);
+    p.wait_for("ready", SECS);
+    p.send(r#"{"op":"status","id":"s","group":"Book club"}"#);
+    let e = answer_to(&mut p, "s", SECS);
+    assert_eq!(e["code"], "no-such-group", "not in yet: {e}");
+    let_in_without_the_name(&ada, None);
+    (s, home, p)
+}
+
+/// Ada's app lets in whoever waits, stops before it sends the room's
+/// name, and sends `text` when there is one.
+fn let_in_without_the_name(ada: &Path, text: Option<&str>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = socketchat_core::client::Client::open(ada, pass())
+            .await
+            .unwrap();
+        let gid = c.groups()[0].id;
+        c.test_fail_next_after_add(gid);
+        let _ = c.sync().await;
+        if let Some(text) = text {
+            c.send_text(gid, text).await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn pipe_prints_a_new_room_before_its_messages_when_the_name_is_late_at_start() {
+    let (_s, home, ada) = ada_on_server();
+    let o = run(&ada, &["new", "Book club"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = run(&ada, &["invite", "--group", "Book club"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let link = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let bo = home.path().join("bo");
+    let o = run(&bo, &["join", &link]);
+    assert!(o.status.success(), "{}", out(&o));
+    let_in_without_the_name(&ada, Some("welcome"));
+    let mut p = PipeProc::start(&bo);
+    let mut seen = Vec::new();
+    while !seen.iter().any(|e: &serde_json::Value| e["ev"] == "room") {
+        seen.push(p.next_event(SECS));
+    }
+    assert!(!seen.iter().any(|e| e["ev"] == "message"), "{seen:?}");
+    let m = p.wait_for("message", SECS);
+    assert_eq!(m["text"], "welcome", "{m}");
+    // It printed once.
+    p.send(r#"{"op":"status","id":"s","group":"nowhere"}"#);
+    loop {
+        let e = p.next_event(SECS);
+        assert_ne!(e["ev"], "message", "{e}");
+        if e["id"] == "s" {
+            break;
+        }
+    }
+}
+
+#[test]
+fn pipe_reports_a_room_whose_name_never_comes() {
+    let (_s, _home, mut p) = pipe_in_a_room_without_its_name();
+    // Well before the next idle sync, a minute away.
+    let room = p.wait_for("room", SECS);
+    assert_eq!(room["group"], "a chat", "{room}");
+}
+
+#[test]
+fn pipe_reports_a_room_that_waits_for_its_name_before_it_quits() {
+    let (_s, _home, mut p) = pipe_in_a_room_without_its_name();
+    std::thread::sleep(Duration::from_millis(500));
+    p.send(r#"{"op":"quit"}"#);
+    let room = p.wait_for("room", SECS);
+    assert_eq!(room["group"], "a chat", "{room}");
+    p.exit(Duration::from_secs(5));
+}
+
 #[test]
 fn pipe_prints_lines_stored_but_unread_once_at_start() {
     let (_s, home, ada, bo) = demo_room();

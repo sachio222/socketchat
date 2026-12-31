@@ -259,9 +259,10 @@ async fn send(
                 // six hours comes back during it, and its rooms with it.
                 roster.links.retry(c);
                 let until = roster.rest_until;
+                let idle = roster.idle(tokio::time::Instant::now());
                 let seen = tokio::select! {
                     tried = roster.links.next() => reached(c, roster, tried, Some(gid)).await?,
-                    _ = rest(c, until, IDLE_PIPE) => pump(c, roster, Some(gid)).await?,
+                    _ = rest(c, until, idle) => pump(c, roster, Some(gid)).await?,
                 };
                 if let Some(last) = seen.ends.last() {
                     end = Some(last.clone());
@@ -629,17 +630,18 @@ pub async fn run(mut c: Client) -> Result<(), Fail> {
         // rooms on the others stay on push meanwhile.
         roster.links.retry(&c);
         let until = roster.rest_until;
+        let idle = roster.idle(tokio::time::Instant::now());
         tokio::select! {
             input = lines.recv() => {
-                let Some(input) = input else { return events::purge(&mut c) };
+                let Some(input) = input else { return events::finish(&mut c, &mut roster) };
                 if let Flow::Quit = answer(&mut c, &mut roster, input).await? {
-                    return events::purge(&mut c);
+                    return events::finish(&mut c, &mut roster);
                 }
             }
             tried = roster.links.next() => {
                 reached(&mut c, &mut roster, tried, None).await?;
             }
-            _ = rest(&mut c, until, IDLE_PIPE) => {
+            _ = rest(&mut c, until, idle) => {
                 pump(&mut c, &mut roster, None).await?;
             }
         }

@@ -76,7 +76,7 @@ Events that answer a command repeat its `id` when it had one. Later versions may
 | `file` | `group`, `from`, `file`, `name`, `size`, `mime` | Someone offered a file. Pass its `file` to `save`. `mime` is the sender's word for the kind of file. |
 | `joined` | `group`, `name`, `verified` | A member appeared in a room. |
 | `left` | `group`, `name` | A member left a room. |
-| `room` | `group`, `verified` | This profile is in a new room, such as one it asked to join before `pipe` started. `verified` is true when the invite checked out and its inviter confirmed it; when false, an `invite_confirmed` may follow. |
+| `room` | `group`, `verified` | This profile is in a new room, such as one it asked to join before `pipe` started. The name comes in a message of its own, so `pipe` holds the room's events until it arrives, for at most 2 seconds. A room whose name is later than that prints as `a chat`, and `renamed` follows with the name. `verified` is true when the invite checked out and its inviter confirmed it; when false, an `invite_confirmed` may follow. |
 | `renamed` | `group`, `old` | A room has a new name, in `group`. `old` is the name it had. Every later event uses the new name. |
 | `topic` | `group`, `text` | A room's topic was set, or cleared when `text` is empty. |
 | `settings` | `group`, `slow_secs`, `invite` | An admin changed a room's settings. `slow_secs` is how long each member who is not an admin waits between messages, 0 when slow mode is off. `invite` is `admins` or `anyone`: who may make invite links. |
