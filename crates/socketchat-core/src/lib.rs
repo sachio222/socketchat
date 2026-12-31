@@ -5,22 +5,33 @@
 
 pub mod add;
 pub mod appmsg;
+#[cfg(feature = "native")]
 pub mod client;
+#[cfg(feature = "native")]
 pub mod close;
 pub mod error;
+#[cfg(feature = "native")]
 pub mod files;
 pub mod invite;
 pub mod keys;
+#[cfg(feature = "native")]
 pub mod net;
+mod offer;
+#[cfg(feature = "native")]
 mod perms;
+#[cfg(feature = "native")]
 pub mod provider;
+#[cfg(feature = "native")]
 pub mod retry;
 pub mod sanitize;
 pub mod settings;
+#[cfg(feature = "native")]
 pub mod store;
 pub mod suite;
+#[cfg(feature = "native")]
 pub mod tls_pq;
 pub mod topic;
+#[cfg(feature = "native")]
 pub mod update;
 
 pub use error::CoreError;

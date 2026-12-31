@@ -26,6 +26,8 @@ The frame decoder has a fuzz target. With a nightly toolchain and `cargo install
 cargo fuzz run frame_decoder
 ```
 
+Website chat has browser tests of its own: see "Test it" in [docs/website-chat.md](docs/website-chat.md). `web/src/loader.js` and `web/src/check.js` are frozen, because every website that uses the chat pins them by hash, and the build stops when they change.
+
 `scripts/idle-memory.sh` and `scripts/startup-time.sh` measure a release build against the performance targets in [docs/design.md](docs/design.md).
 
 ## Lint
@@ -58,6 +60,9 @@ It fails when `Cargo.lock` holds a library released less than 30 days ago, unles
 | `socketchat-tui` | The terminal chat screen on top of `socketchat-core`, built with ratatui and crossterm. |
 | `socketchat-testkit` | Test helpers that start a real server and headless clients, plus every integration test that needs both. |
 | `socketchat` | The binary: the chat screen, `server` subcommands, and a few commands for scripts. |
+| `socketchat-web` | Website chat: the rooms, signed device lists and messages that a browser and its server share. |
+| `socketchat-web-server` | The website chat's server, the `socketchat-web` program. |
+| `socketchat-web-wasm` | `socketchat-web` as a browser loads it. The pages and scripts around it are in `web/`. |
 
 [docs/architecture.md](docs/architecture.md) explains how they fit together, and [docs/protocol.md](docs/protocol.md) describes the bytes on the wire.
 

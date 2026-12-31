@@ -1,0 +1,48 @@
+[package]
+name = "socketchat-web-server"
+description = "The server between a website's chat and its owner's inbox. It stores locked messages it cannot read."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.dist]
+dist = false
+
+[[bin]]
+name = "socketchat-web"
+path = "src/main.rs"
+
+[dependencies]
+socketchat-proto.workspace = true
+socketchat-core.workspace = true
+socketchat-web = { path = "../socketchat-web" }
+openmls.workspace = true
+openmls_rust_crypto.workspace = true
+openmls_traits.workspace = true
+openmls_sqlite_storage.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+tokio.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-native-certs.workspace = true
+# Without "handshake": src/http.rs answers it, which leaves out four packages.
+tokio-tungstenite = { version = "=0.30.0", default-features = false }
+ring = "0.17"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[dev-dependencies]
+socketchat-web = { path = "../socketchat-web", features = ["test-hooks"] }
+tempfile.workspace = true
+rcgen.workspace = true

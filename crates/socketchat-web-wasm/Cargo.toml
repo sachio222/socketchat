@@ -1,0 +1,36 @@
+[package]
+name = "socketchat-web-wasm"
+description = "The website chat and the inbox, as the browser loads them."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.dist]
+dist = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# One of these per build, so a customer never downloads the inbox.
+customer = []
+inbox = ["dep:qrcode"]
+
+[dependencies]
+qrcode = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+socketchat-web = { path = "../socketchat-web" }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "=0.2.128"
+# Random numbers from the browser's own generator, and its clock.
+openmls = { workspace = true, features = ["js"] }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }

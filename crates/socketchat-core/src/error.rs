@@ -10,6 +10,7 @@ pub enum CoreError {
     ProfileExists,
     #[error("Socketchat is already open on this profile.")]
     ProfileInUse,
+    #[cfg(feature = "native")]
     #[error(transparent)]
     Net(#[from] crate::net::NetError),
     /// A server could not be reached. `server` comes from
@@ -28,6 +29,7 @@ pub enum CoreError {
     FileTooLarge { limit_mb: u64 },
     #[error("local storage: {0}")]
     Storage(String),
+    #[cfg(feature = "native")]
     /// A link names a server this profile already uses, with a different
     /// certificate. Nothing changes until the person accepts the new one.
     #[error(
@@ -42,6 +44,7 @@ pub enum CoreError {
         pinned: [u8; 32],
         offered: [u8; 32],
     },
+    #[cfg(feature = "native")]
     /// This profile keeps a server address that apps refuse in a link,
     /// such as a name with letters outside ASCII.
     #[error(
@@ -53,6 +56,7 @@ pub enum CoreError {
     Other(String),
 }
 
+#[cfg(feature = "native")]
 impl From<rusqlite::Error> for CoreError {
     fn from(e: rusqlite::Error) -> Self {
         CoreError::Storage(e.to_string())

@@ -142,6 +142,26 @@ Text from other people, and from links they send, reaches your terminal. Socketc
 - **Unverified joins.** When an invite check fails, the app shows a red warning. A join whose inviter has not confirmed it yet shows no verified mark. A verified mark comes from the invite link or from comparing safety numbers with `/verify`; a matching display name proves nothing.
 - **Direct message setup inside a shared room.** `/dm` exchanges its `DmRequest` (the new chat's group ID, one-time invite token and asker's key) and `DmAccept` (KeyPackages) unsealed inside the shared room's encrypted messages, for compatibility with 0.4.0 to 0.7.0 apps. Other members of that shared room can see that a direct message was started and its invite token; a hostile member in that room can race to spend the token before the invited person registers, stopping the direct message from opening (they cannot read the messages or pose as the inviter). To avoid that exposure, start a two-person chat with `/invite --dm` instead.
 
+## Website chat
+
+Website chat is a separate program, `socketchat-web`, with its own browser code. [docs/website-chat.md](docs/website-chat.md) explains how to run it. It is new, and nobody outside the project has reviewed it. Each chat is an MLS group in the same post-quantum suite as a room in the app, with one customer and the owner's devices in it.
+
+**What its server sees.** Each visitor's IP address as soon as the button loads. When a chat opens, when each message is sent, its size rounded up to blocks of 256 bytes, when someone types, which chat an owner has on screen, and the names of the websites a line runs on. If the owner turns on phone alerts, the push company of their browser learns the device's address, the server's address and the time of each alert, and never a word of a message.
+
+**What it never sees.** Messages, the page a customer wrote from (unless your website's own referrer setting sends full addresses to other sites), the keys that open a chat, and what a visitor picked from the automatic helper.
+
+**What stops the server from changing the code on your website.** The line you paste pins a small loader by its SHA-384 hash, so the browser refuses it if one byte differs. The loader runs only files signed with one of two release keys, whose private halves stay off the server.
+
+**What it does not protect:**
+
+- **An inbox on a server someone else controls.** The inbox is a page the server itself sends. An installed inbox keeps a checked copy and refuses unsigned changes, but whoever controls the server can replace the part that checks, and can give a new device any code on its first visit. Run the server yourself, or trust whoever does.
+- **A visitor who comes for the first time.** Their browser does not know which version is newest, so a dishonest server can give them an older signed version until its end date.
+- **A stolen release key.** Whoever holds one can sign code that every visitor's browser accepts. The spare key covers a lost key and does not cancel a stolen one. After a theft, make new keys and paste a new line.
+- **Your website itself.** Whoever can change your website's pages can replace the chat with their own.
+- **A shared computer.** A visitor's chat stays in their browser until it erases itself, and an expired one until their next visit. Browser history still shows that they visited.
+- **A stolen device of the owner.** It opens every chat still on it. Removing it from the list keeps it out of later messages while the server is honest. After a theft, make a new line too.
+- **Who the customer is.** Customers have no account, so nothing proves who is writing.
+
 ## Known advisories
 
 The project checks dependencies with `cargo deny check` on every change. Its `deny.toml` lists the advisories it ignores and why.

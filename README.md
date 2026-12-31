@@ -120,6 +120,10 @@ Type `/help` in the chat screen to see every command. Click a room to open it, c
 
 `socketchat pipe` stays connected and talks in JSON lines: a program writes one command per line to its standard input and reads one event per line from its standard output, including each message that arrives. A web page or an AI agent can use it to send and save messages and files, make invites, list a room's members and remove someone. [docs/pipe.md](docs/pipe.md) lists every command, event and error. For a one-off job, `socketchat send` and `socketchat sync` print and exit.
 
+## Chat for your website
+
+This repository also holds a private chat for websites. Customers write to you from a button on your page, you answer from an inbox in your browser, and the server in between cannot read a word. You run that server yourself, and it's free. It is a separate program you build from source for now: [docs/website-chat.md](docs/website-chat.md) shows how to try it on your own computer and how to put it on your website. It is new and has had no outside security review.
+
 ## What leaving and closing delete
 
 When you leave a room, Socketchat deletes the room's keys from your computer at once. When you are removed or the room closes, it deletes them as soon as your app learns of it, which for an app that was not running is its next sync with the server. The room's messages go once you have read them: after your own leave at once, and after a removal or a close when you open another room or quit. Messages you have not read stay until you read them. Once 30 days have passed since the room ended for you, Socketchat deletes them anyway the next time it opens, you open another room or it quits. `/clear` deletes a room's messages and its files list from your computer while you stay in it. Deletion happens in each person's own app, so other members keep their copies, and anyone can photograph a screen. A 0.5.0 server deletes everything it holds for a room once the last member's app leaves while alone in it, as an admin's app does at the end of a close. [SECURITY.md](SECURITY.md) has the details.
@@ -159,6 +163,7 @@ The server stores and forwards encrypted data. It never sees message text, file 
 - [docs/files-photos-videos.md](docs/files-photos-videos.md): how sending files works and its limits, for everyone.
 - [docs/pipe.md](docs/pipe.md): `socketchat pipe`, for a program or an AI agent that stays connected, with every command, event and error.
 - [docs/running-a-server.md](docs/running-a-server.md): a server that runs all the time, on a cloud server, a home computer or a Raspberry Pi.
+- [docs/website-chat.md](docs/website-chat.md): private chat for a website, from trying it at home to running it for visitors.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.
 - [ROADMAP.md](ROADMAP.md): planned work, and where help is welcome.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and reviews.

@@ -6,3 +6,10 @@
 
 # Scratch workspaces for agent-run plans
 /.superpowers/
+
+# Built browser files
+/web/dist/
+/web/dist.next/
+# Throwaway signing keys
+/web/test-keys/
+*.pem

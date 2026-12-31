@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Marlowe Rings</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{font:17px/1.55 "Avenir Next","Segoe UI",system-ui,sans-serif;color:#1b1b1d;background:#fff}
+nav{display:flex;flex-wrap:wrap;justify-content:space-between;gap:20px;padding:24px 40px}
+nav b{font-size:19px}nav span{color:#55534d}
+.h{background:#cfc8be;padding:84px 40px 92px}
+h1{font-size:clamp(38px,6vw,60px);line-height:1.06;font-weight:500;letter-spacing:-.03em;max-width:11ch}
+.h p{margin-top:22px;max-width:34ch;color:#46433c;font-size:18px}
+.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:40px;padding:44px 40px}
+.g b{display:block}.g span{color:#5a574f}
+form{margin:12px 40px 120px;border:1px solid #bdb8ab;border-radius:14px;padding:24px;max-width:760px}
+form p{color:#5a574f;margin-top:6px}
+textarea{display:block;width:100%;height:130px;margin:14px 0 16px;border:1px solid #8f8b80;border-radius:10px;padding:12px;font:14px/1.5 ui-monospace,Menlo,monospace}
+button{font:inherit;border:0;border-radius:10px;background:#1b1b1d;color:#fff;min-height:46px;padding:0 18px;cursor:pointer}
+</style>
+</head>
+<body>
+<nav><b>Marlowe Rings</b><span>Rings, repairs and resizing</span></nav>
+<div class="h"><h1>Rings made to order</h1><p>Tell us the stone and the size. We draw it, you change it, then we make it.</p></div>
+<div class="g"><p><b>Four weeks</b><span>From drawing to finished ring</span></p><p><b>Free resizing</b><span>In the first year</span></p><p><b>Tuesday to Saturday</b><span>10 to 6</span></p></div>
+<form id="f"><b>Test shop: paste your chat line here</b><p>On a real website the line goes into the page's code. This page keeps it in your browser.</p><textarea id="t" aria-label="Chat line" spellcheck="false"></textarea><button>Add the line</button></form>
+<script>
+const box = document.getElementById('t');
+const form = document.getElementById('f');
+const put = (text) => {
+  const line = new DOMParser().parseFromString(text, 'text/html').querySelector('script[data-chat]');
+  if (!line) return false;
+  const s = document.createElement('script');
+  for (const a of line.attributes) s.setAttribute(a.name, a.value);
+  document.body.append(s);
+  return true;
+};
+box.value = localStorage.getItem('line') || '';
+form.hidden = put(box.value);
+form.onsubmit = (e) => {
+  e.preventDefault();
+  localStorage.setItem('line', box.value);
+  location.reload();
+};
+</script>
+</body>
+</html>

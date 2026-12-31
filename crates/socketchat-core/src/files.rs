@@ -11,27 +11,15 @@ use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
-use serde::{Deserialize, Serialize};
 use socketchat_proto::msg::FileId;
 
+pub use crate::offer::FileOffer;
 use crate::CoreError;
 
 /// Plaintext bytes per chunk.
 pub const CHUNK: usize = 64 * 1024;
 /// Bytes the cipher adds to each chunk.
 pub const TAG: usize = 16;
-
-/// What a group member needs to fetch, open and check a file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileOffer {
-    pub id: FileId,
-    pub name: String,
-    pub size: u64,
-    pub mime: String,
-    pub sha256: [u8; 32],
-    pub key: [u8; 32],
-    pub nonce_prefix: [u8; 19],
-}
 
 impl FileOffer {
     /// Whether this is a photo the sender's app cleaned of location and

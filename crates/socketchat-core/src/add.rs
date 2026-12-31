@@ -286,6 +286,7 @@ pub fn open_answer(
 /// Whether an app that says it runs `version` knows this kind of invite:
 /// one after 0.5.2. No version, or one that does not read, means an app
 /// from before 0.5.0, which says none.
+#[cfg(feature = "native")]
 pub fn knows_add(version: Option<&str>) -> bool {
     use crate::update::Version;
     let Some(v) = version.and_then(Version::parse) else {
@@ -296,6 +297,7 @@ pub fn knows_add(version: Option<&str>) -> bool {
 
 /// Whether an app that says it runs `version` supports post-quantum X-Wing
 /// HPKE sealing for invites by name (0.7.0 and later).
+#[cfg(feature = "native")]
 pub fn knows_pq_add(version: Option<&str>) -> bool {
     use crate::update::Version;
     let Some(v) = version.and_then(Version::parse) else {

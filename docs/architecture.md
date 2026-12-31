@@ -25,6 +25,9 @@ A relay server keeps an ordered log of MLS messages for each group and checks ev
 | `socketchat-tui` | The terminal chat screen, built with ratatui and crossterm, on top of `socketchat-core`. |
 | `socketchat-testkit` | `TestServer` and `TestClient` helpers, and the integration tests that need a real server. It exists because `socketchat-server` depends on `socketchat-core`, so core's own tests cannot start a server. |
 | `socketchat` | The binary. `socketchat` opens the chat screen, `socketchat server ...` runs the relay, `socketchat join <link>` redeems a link, `socketchat invites` lists and cancels open invite links, `socketchat servers` lists the servers a profile knows and forgets one, and `new`, `invite`, `send`, `log`, `status` and `sync` serve scripts. |
+| `socketchat-web` | Website chat without a screen: one customer's side, the owner's side, and the messages between them and the server. It builds on `socketchat-core` without its `native` feature, so the same source runs in a browser. |
+| `socketchat-web-server` | The website chat's server: one WebSocket per browser, one SQLite database, and phone alerts. |
+| `socketchat-web-wasm` | The two WebAssembly builds of `socketchat-web`: the customer's and the inbox. |
 
 ## The client engine
 
