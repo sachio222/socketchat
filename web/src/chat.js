@@ -9,8 +9,8 @@ const lines = el('div', { class: 'lines', role: 'log', 'aria-live': 'polite', 'a
 const typing = typingBox();
 const note = el('div', { class: 'note', role: 'status' });
 const helper = makeHelper(answers(chat.helper));
-const priv = el('p', {}, `Only you and the people at ${shop} can read this.`);
-const why = el('ul', { hidden: true },
+const only = el('p', { class: 'mid' }, `Only you and the people at ${shop} can read this.`);
+const why = el('ul', { class: 'why', hidden: true },
   el('li', {}, 'Your browser locks each message before it leaves, and only the shop\'s own devices can open it.'),
   el('li', {}, 'The lock combines ML-KEM-768 with X25519, so a message recorded today should stay closed to a future quantum computer.'),
   el('li', {}, 'The chat server sees when you type, when you send and your internet address, because it has to pass messages along.'),
@@ -22,12 +22,13 @@ const more = el('button', { type: 'button', class: 'pq', 'aria-expanded': 'false
 } }, icon('lock'), 'Post-quantum encrypted', icon('down'));
 const bar = keepBar();
 const form = el('form', { onsubmit: (e) => { e.preventDefault(); submit(); } },
-  say, el('button', { class: 'send', 'aria-label': 'Send' }, icon('send')));
+  say, el('button', { class: 'send', 'aria-label': 'Send' }, icon('up')));
+const face = () => button.querySelector('svg').cloneNode(true);
 const panel = el('section', { class: 'panel', role: 'dialog', 'aria-label': `Chat with ${shop}`, hidden: true },
-  el('header', {}, el('b', {}, shop),
+  el('header', {}, el('span', { class: 'who' }, face()), el('div', { class: 'name' }, el('b', {}, shop), more),
     el('button', { type: 'button', class: 'x', 'aria-label': 'Close chat', onclick: () => shut() }, icon('close'))),
-  el('div', { class: 'priv' }, more, priv, why),
-  el('div', { class: 'msgs' }, helper?.box, lines, typing, note), bar.box, form);
+  why,
+  el('div', { class: 'msgs' }, only, helper?.box, lines, typing, note), form, bar.box);
 root.append(panel);
 const scroll = panel.querySelector('.msgs');
 
@@ -137,7 +138,6 @@ function keepBar() {
   const box = el('div', { class: 'keep', hidden: true });
   const small = (text, onclick, name = 'b') => el('button', { type: 'button', class: name, onclick }, text);
   let sure = false;
-  let erased = false;
   let v = null;
   let drawn = '';
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -150,20 +150,23 @@ function keepBar() {
   const turn = (on) => () => {
     sure = on;
     draw();
+    // The question takes room, and the newest message should stay in view.
+    scroll.scrollTop = scroll.scrollHeight;
   };
   const erase = async () => {
     sure = false;
     say.value = '';
     types('', true);
-    erased = !!(await ask('erase'));
+    await ask('erase');
     show(latest);
-    (helper?.active() || say).focus({ preventScroll: true });
+    panel.querySelector('.gone button')?.focus({ preventScroll: true });
   };
   const draw = () => {
     const some = v.lines.length > 0;
-    if (some) erased = false;
-    else sure = false;
-    const end = v.leaving ? 'This chat will be erased when you close this tab or leave this website. Copy anything you need first.' : `This chat will be erased in ${rest()}. Copy anything you need before then.`;
+    if (!some) sure = false;
+    // One thing at a time: no writing while the question is open.
+    panel.classList.toggle('asking', sure);
+    const end = `Gone ${v.leaving ? 'when you leave this website' : `in ${rest()}`}, so copy what you need.`;
     const kind = some ? (sure ? 'sure' : end) : v.can_leave ? `choose ${v.leaving}` : '';
     if (kind === drawn) return;
     drawn = kind;
@@ -182,18 +185,19 @@ function keepBar() {
         el('div', { class: 'two' }, small('Erase chat', erase, 'b dark'), no));
       no.focus({ preventScroll: true });
     } else {
-      box.replaceChildren(el('div', { class: 'one' }, el('p', {}, end), small('Erase', turn(true))));
+      box.replaceChildren(el('div', { class: 'one' }, el('p', {}, end), small('Erase', turn(true), 'erase')));
     }
   };
   return {
     box,
     leaving: () => !!v?.leaving,
-    erased: () => erased,
     show(next, closed) {
       v = next;
       if (!closed && !v.loading) return draw();
       box.hidden = true;
       drawn = '';
+      sure = false;
+      panel.classList.remove('asking');
     },
   };
 }
@@ -237,6 +241,22 @@ function glance() {
 }
 document.addEventListener('visibilitychange', glance);
 
+/**
+ * A chat that was here and went, by hand or by the clock, ends in a quiet
+ * screen. If the helper greeted again, it would look as if nothing was erased.
+ */
+let had = false;
+let over = false;
+function gone() {
+  return el('div', { class: 'gone' }, face(), el('b', {}, 'All gone'),
+    el('p', {}, 'This chat is cleared from your browser. Your history still shows this website, so clear that too if you share this device.'),
+    el('button', { type: 'button', class: 'b', onclick: () => {
+      over = false;
+      show(latest);
+      (helper?.active() || say).focus({ preventScroll: true });
+    } }, 'Start a new chat'));
+}
+
 let told = '';
 function show(v) {
   latest = v;
@@ -247,22 +267,28 @@ function show(v) {
     no_storage: ['This browser can\'t save a chat', 'Without saving, a reply could never reach you. Try a normal window instead of a private one.'],
     blocked: ['The chat didn\'t open', 'This browser or website blocked the encryption, and the chat won\'t run without it. Use the shop\'s contact page instead.'],
   }[v.phase];
-  form.hidden = !!closed;
-  panel.querySelector('.priv').hidden = !!closed;
+  if (v.loading || closed) had = over = false;
+  else if (v.lines.length) [had, over] = [true, false];
+  else if (had) [had, over] = [false, true];
+  const quiet = !!closed || over;
+  form.hidden = quiet;
+  only.hidden = quiet;
+  more.hidden = !!closed;
+  if (closed) why.hidden = true;
   // The helper keeps the picked question in view, so only real messages scroll.
   const end = v.lines.length > 0 && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
-  bar.show(v, !!closed);
-  helper?.show(v, !!closed);
+  bar.show(v, quiet);
+  helper?.show(v, quiet);
   keep(lines, v.lines, line, (e, l) => e.classList.toggle('wait', l.mark === 'waiting'));
   showTyping(typing, !closed && v.typing && shop);
   const s = closed ? null : status(v);
-  const text = JSON.stringify([closed, s, v.lines.length > 0, bar.erased()]);
+  const text = JSON.stringify([closed, s, v.lines.length > 0, over]);
   if (text !== told) {
     told = text;
     note.replaceChildren(
       closed ? el('div', { class: 'shut' }, el('b', {}, closed[0]), el('p', {}, closed[1]))
         : s ? el('p', { class: 'st' }, icon(s[0]), el('span', {}, s[1]))
-          : bar.erased() ? el('p', { class: 'hint' }, 'This chat is gone from your browser. The history still shows that you visited this website, so clear that too if you share this computer.')
+          : over ? gone()
           : v.lines.length || helper ? '' : el('p', { class: 'hint' }, 'Ask away. You don\'t need to give a name, an email or a phone number.'));
   }
   if (end) scroll.scrollTop = scroll.scrollHeight;
@@ -289,6 +315,11 @@ chat.open = () => {
   button.removeAttribute('aria-busy');
   button.hidden = true;
   panel.hidden = false;
+  // Someone who opens it again wants a chat, not the end of the last one.
+  if (over) {
+    over = false;
+    show(latest);
+  }
   // Not the field while there are choices, or a phone's keyboard covers them.
   (helper?.active() || say).focus({ preventScroll: true });
   scroll.scrollTop = scroll.scrollHeight;

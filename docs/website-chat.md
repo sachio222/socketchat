@@ -132,7 +132,7 @@ sudo journalctl -u socketchat-web | grep setup
 
 ### 4. Paste the line
 
-Open the setup link in the browser you will answer from. It works once, and whoever opens it first owns the inbox. Pick your shop's name and color, copy the line, and paste it into your website before `</body>`.
+Open the setup link in the browser you will answer from. It works once, and whoever opens it first owns the inbox. Pick your shop's name and color, copy the line, and paste it into your website before `</body>`. The chat takes your page's font, and turns dark on a dark page, so there is nothing to style.
 
 The first website that loads the line gets the chat. When another one tries, your inbox asks you first, so nobody can put your chat on their site.
 
@@ -155,7 +155,7 @@ A visitor's browser keeps the chat so they can come back for your answer. On a s
 
 - 24 hours after they read your answer. You can pick 1 hour or 7 days under Website in the inbox.
 - 7 days after their last message, when no answer came.
-- At once, when they press Erase.
+- At once, when they press Erase. The window then says "All gone", and stays quiet until they start a new chat or open it again.
 - When they leave, if they ticked "Forget this chat when I leave" before writing.
 
 A browser can only erase while a page of your website is open. An expired chat stays in the browser's files until the next visit, where someone with technical skill could find it. Your own copy stays in your inbox, and closed chats there are deleted after 30 days unless you change that under Devices.

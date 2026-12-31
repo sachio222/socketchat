@@ -70,21 +70,21 @@ await w.finish(async () => {
     await openChat(cust);
     await write(cust, RINGS);
     await saysSent(cust);
-    await cust.until(bar('This chat will be erased in 7 days'), 'the week');
+    await cust.until(bar('Gone in 7 days'), 'the week');
     same(await holds(cust), ['customer', 'until']);
     await openLatest(owner, RINGS);
     await reply(owner, 'We keep secrets well');
     await sees(cust, 'We keep secrets well');
-    await cust.until(bar('This chat will be erased in 24 hours'), 'the day');
+    await cust.until(bar('Gone in 24 hours'), 'the day');
     await look(cust, 'e1-day');
   });
 
   await w.step('an answer that arrives behind a closed window counts as unread', async () => {
     await cust.run(`${ROOT}.querySelector('.x').click()`);
     await reply(owner, 'Shall I put one aside?');
-    await cust.until(bar('This chat will be erased in 7 days'), 'the week');
+    await cust.until(bar('Gone in 7 days'), 'the week');
     await openChat(cust);
-    await cust.until(bar('This chat will be erased in 24 hours'), 'the day');
+    await cust.until(bar('Gone in 24 hours'), 'the day');
   });
 
   await w.step('an answer in a tab behind other tabs counts as unread until someone looks', async () => {
@@ -92,9 +92,9 @@ await w.finish(async () => {
     await turn(true);
     await reply(owner, 'It stays here until Friday');
     await sees(cust, 'It stays here until Friday');
-    await cust.until(bar('This chat will be erased in 7 days'), 'the week');
+    await cust.until(bar('Gone in 7 days'), 'the week');
     await turn(false);
-    await cust.until(bar('This chat will be erased in 24 hours'), 'the day');
+    await cust.until(bar('Gone in 24 hours'), 'the day');
   });
 
   await w.step('a day later the shop\'s page erases it, though nobody opens the chat', async () => {
@@ -121,7 +121,7 @@ await w.finish(async () => {
     await openLatest(owner, 'Open all day');
     await reply(owner, 'So are we');
     await sees(p, 'So are we');
-    await p.until(bar('This chat will be erased in 24 hours'), 'the day');
+    await p.until(bar('Gone in 24 hours'), 'the day');
     await ahead(p, 24 * HOUR + 5);
     await p.until(nothing, 'an empty window');
     await waitHolds(p, []);
@@ -148,6 +148,7 @@ await w.finish(async () => {
     await look(cust, 'e3-erased');
     await owner.until(has('This chat is closed'), 'the note');
     same(await owner.run(has('Delete me')), true);
+    await cust.run(`${ROOT}.querySelector('.gone button').click()`);
     await write(cust, 'Somebody new');
     await saysSent(cust);
     same(await lines(cust), ['me: Somebody new']);
@@ -169,7 +170,7 @@ await w.finish(async () => {
     await write(cust, 'Not at home');
     await saysStay(cust);
     same(await holds(cust), ['tab']);
-    await cust.until(bar('This chat will be erased when you close this tab'), 'the promise');
+    await cust.until(bar('Gone when you leave this website'), 'the promise');
     await look(cust, 'e5-leaving');
     await cust.go(`${w.SHOP}/another`);
     await openChat(cust);
@@ -226,7 +227,7 @@ await w.finish(async () => {
     await openChat(p);
     await p.until(bar('Forget this chat when I leave'), 'the choice');
     await look(p, 'e7-phone-choice');
-    const edges = await p.run(`(()=>{const r=(q)=>${ROOT}.querySelector(q).getBoundingClientRect();const f=r('form input'),c=r('.keep input'),t=r('.keep label');return [Math.round(c.left-f.left), t.bottom+8<=r('form').top]})()`);
+    const edges = await p.run(`(()=>{const r=(q)=>${ROOT}.querySelector(q).getBoundingClientRect();const f=r('form'),c=r('.keep input');return [Math.round(c.left-f.left), f.bottom+8<=c.top]})()`);
     same(edges, [0, true]);
     await write(p, 'For one hour');
     await saysSent(p);
@@ -234,7 +235,7 @@ await w.finish(async () => {
     await openLatest(owner, 'For one hour');
     await reply(owner, 'Quick then');
     await sees(p, 'Quick then');
-    await p.until(bar('This chat will be erased in 60 minutes'), 'the hour');
+    await p.until(bar('Gone in 60 minutes'), 'the hour');
     await look(p, 'e8-phone-hour');
     await p.close();
   });

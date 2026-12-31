@@ -22,6 +22,7 @@ const PATHS = {
   lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 017 0v3',
   down: 'M6 9l6 6 6-6',
   back: 'M15 5l-7 7 7 7',
+  up: 'M12 19V5M6 11l6-6 6 6',
   warn: 'M12 4l9 16H3zM12 10v4M12 17v.5',
 };
 

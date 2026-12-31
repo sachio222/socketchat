@@ -3,6 +3,7 @@
 //
 //   node web/test/helper.mjs [chrome|firefox|webkit] [folder for screenshots]
 import { button, go, has, look, openChat, press, reply, ROOT, same, saysSent, sees, setUp, world, write } from './world.mjs';
+import { sleep } from './drive.mjs';
 
 const w = await world(process.argv[2] || 'chrome', process.argv[3], { port: 8835 });
 const b = w.browser;
@@ -139,21 +140,67 @@ await w.finish(async () => {
     await p.close();
   });
 
-  await w.step('erasing the chat also takes the picked questions off the screen', async () => {
+  await w.step('erasing ends the chat, and nothing talks until the customer starts a new one', async () => {
     const p = await visit(await b.context(), 'erased');
+    const hit = (t) => p.run(`(()=>{[...${ROOT}.querySelectorAll('.keep button,.note button')].find(e=>e.innerText===${JSON.stringify(t)}).click();return true})()`);
+    const chatThenErase = async () => {
+      await offers(p, 3);
+      await pick(p, SIZE);
+      await offers(p, 2);
+      await write(p, 'A secret');
+      await saysSent(p);
+      await hit('Erase');
+      await hit('Erase chat');
+      await p.until(`${ROOT}.querySelectorAll('.lines>*').length===0`, 'an empty window');
+      // Longer than the helper takes to greet someone.
+      await sleep(2500);
+      const seen = await p.run(`${ROOT}.querySelector('.panel').innerText`);
+      same([SIZE, 'A secret', 'automatic helper', PERSON].filter((t) => seen.includes(t)), []);
+      same(seen.includes('All gone'), true);
+      same(await p.run(`${ROOT}.querySelector('form').getClientRects().length`), 0);
+    };
+    await openChat(p);
+    await chatThenErase();
+    await look(p, 'h9-gone');
+    await hit('Start a new chat');
+    same(await p.run(`${ROOT}.querySelector('.note').innerText`), '');
+    await chatThenErase();
+    // Closing the window is enough too: it opens as new.
+    await p.run(`${ROOT}.querySelector('.x').click()`);
     await openChat(p);
     await offers(p, 3);
-    await pick(p, SIZE);
-    await offers(p, 2);
-    await write(p, 'A secret');
-    await saysSent(p);
-    const hit = (t) => p.run(`(()=>{[...${ROOT}.querySelectorAll('.keep button')].find(e=>e.innerText===${JSON.stringify(t)}).click();return true})()`);
-    await hit('Erase');
-    await hit('Erase chat');
-    await p.until(`${ROOT}.querySelectorAll('.lines>*').length===0`, 'an empty window');
-    await offers(p, 3);
     same((await guide(p)).length, 1);
+    same(await p.run(`${ROOT}.querySelector('.note').innerText`), '');
     await p.close();
+  });
+
+  await w.step('the chat fits a light or dark page, in the page\'s font, and stays readable in any color', async () => {
+    const line = w.line;
+    try {
+      for (const [n, back, color] of [[1, '#000', '#c84034'], [2, '#000', '#17171b'], [3, '#fff', '#e8762c'], [4, '#fff', '#ffd400']]) {
+        w.line = `<style>body{background:${back};font-family:Georgia,serif}</style>${line.replace(/data-color="[^"]*"/, `data-color="${color}"`)}`;
+        const p = await visit(await b.context(), `page ${n}`);
+        await openChat(p);
+        const seen = await p.run(`(()=>{
+          const lum=(c)=>{const v=c.match(/[\\d.]+/g).slice(0,3).map(x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4});return .2126*v[0]+.7152*v[1]+.0722*v[2]};
+          const contrast=(x,y)=>{const [a,b]=[lum(x),lum(y)].sort((a,b)=>b-a);return (a+.05)/(b+.05)};
+          const at=(q)=>getComputedStyle(${ROOT}.querySelector(q));
+          const launch=at('.launch'),panel=at('.panel'),soft=at('.pq');
+          return {
+            dark:lum(panel.backgroundColor)<.1,
+            font:panel.fontFamily.startsWith('Georgia'),
+            onButton:contrast(launch.color,launch.backgroundColor)>=4.5,
+            words:contrast(panel.color,panel.backgroundColor)>=7,
+            soft:contrast(soft.color,panel.backgroundColor)>=4.5,
+            button:lum(getComputedStyle(document.body).backgroundColor)>.5||contrast(launch.backgroundColor,getComputedStyle(document.body).backgroundColor)>=3,
+          }})()`);
+        same([color, seen], [color, { dark: back === '#000', font: true, onButton: true, words: true, soft: true, button: true }]);
+        await look(p, `h10-page-${n}`);
+        await p.close();
+      }
+    } finally {
+      w.line = line;
+    }
   });
 
   await w.step('Escape still closes the chat after a choice', async () => {
