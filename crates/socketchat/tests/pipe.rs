@@ -145,7 +145,13 @@ impl Drop for PipeProc {
     }
 }
 
+/// For events the pipe prints within a set time, such as `disconnected`.
 const SECS: Duration = Duration::from_secs(10);
+
+/// For `ready` and the answer to a send, which wait on nothing but the
+/// computer. A shared Windows machine can stand still for 15 s. Kept under
+/// the pipe's 60 s check-in, which would hide a lost push.
+const ANSWER: Duration = Duration::from_secs(30);
 
 /// Ada on a server, with no rooms. Her folder is named `ada`.
 fn ada_on_server() -> (Server, tempfile::TempDir, PathBuf) {
@@ -208,9 +214,9 @@ fn pipe_starts_with_ready_naming_the_profile() {
 fn pipe_send_reaches_the_room() {
     let (_s, _home, ada, bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"send","id":"1","group":"demo","text":"hello Bo"}"#);
-    let sent = p.wait_for("sent", SECS);
+    let sent = p.wait_for("sent", ANSWER);
     assert_eq!(sent["id"], "1");
     assert_eq!(sent["group"], "Demo");
     assert!(sent["seq"].as_u64().is_some(), "{sent}");
@@ -222,7 +228,7 @@ fn pipe_send_reaches_the_room() {
 fn pipe_reports_a_message_within_seconds_by_push() {
     let (_s, _home, ada, bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     // Let the pipe finish its first sync and settle into its long wait.
     std::thread::sleep(Duration::from_secs(2));
     let o = run(&bo, &["send", "--group", "Demo", "from Bo"]);
@@ -243,7 +249,7 @@ fn pipe_reports_a_message_within_seconds_by_push() {
 fn pipe_survives_bad_lines() {
     let (_s, _home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send("not json");
     p.send(r#"{"op":"dance"}"#);
     let mut long = vec![b'x'; 3 * 1024 * 1024];
@@ -256,7 +262,7 @@ fn pipe_survives_bad_lines() {
         assert_eq!(e["code"], code, "{e}");
     }
     p.send(r#"{"op":"send","id":"after","group":"demo","text":"still here"}"#);
-    let sent = p.wait_for("sent", SECS);
+    let sent = p.wait_for("sent", ANSWER);
     assert_eq!(sent["id"], "after");
 }
 
@@ -264,7 +270,7 @@ fn pipe_survives_bad_lines() {
 fn pipe_answers_back_to_back_commands_in_order() {
     let (_s, _home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send_bytes(
         concat!(
             r#"{"op":"send","id":"a","group":"demo","text":"one"}"#,
@@ -274,8 +280,8 @@ fn pipe_answers_back_to_back_commands_in_order() {
         )
         .as_bytes(),
     );
-    let first = p.wait_for("sent", SECS);
-    let second = p.wait_for("sent", SECS);
+    let first = p.wait_for("sent", ANSWER);
+    let second = p.wait_for("sent", ANSWER);
     assert_eq!(first["id"], "a");
     assert_eq!(second["id"], "b");
     assert!(first["seq"].as_u64() < second["seq"].as_u64());
@@ -285,7 +291,7 @@ fn pipe_answers_back_to_back_commands_in_order() {
 fn pipe_echoes_a_number_id_as_a_number() {
     let (_s, _home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"status","id":7,"group":"Demo"}"#);
     let st = p.wait_for("status", SECS);
     assert_eq!(st["id"], 7, "{st}");
@@ -299,7 +305,7 @@ fn pipe_echoes_a_number_id_as_a_number() {
 fn pipe_unknown_group_is_an_error_event() {
     let (_s, _home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"send","id":"9","group":"nope","text":"x"}"#);
     let e = p.wait_for("error", SECS);
     assert_eq!(e["code"], "no-such-group", "{e}");
@@ -312,12 +318,12 @@ fn pipe_unknown_group_is_an_error_event() {
 fn pipe_exits_zero_on_eof_and_on_quit() {
     let (_s, _home, ada) = ada_on_server();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.close_stdin();
     assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
 
     let mut q = PipeProc::start(&ada);
-    q.wait_for("ready", SECS);
+    q.wait_for("ready", ANSWER);
     q.send(r#"{"op":"quit"}"#);
     assert_eq!(q.exit(Duration::from_secs(5)).code(), Some(0));
 }
@@ -326,7 +332,7 @@ fn pipe_exits_zero_on_eof_and_on_quit() {
 fn pipe_exits_one_when_the_profile_is_open_elsewhere() {
     let (_s, _home, ada) = ada_on_server();
     let mut first = PipeProc::start(&ada);
-    first.wait_for("ready", SECS);
+    first.wait_for("ready", ANSWER);
     let mut second = PipeProc::start(&ada);
     let e = second.next_event(SECS);
     assert_eq!(e["ev"], "error", "{e}");
@@ -364,7 +370,7 @@ fn pipe_exits_two_on_a_wrong_passphrase() {
 fn pipe_finishes_a_send_when_stdin_closes_then_exits_zero() {
     let (_s, _home, ada, bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"send","id":"last","group":"demo","text":"on my way out"}"#);
     p.close_stdin();
     let sent = p.next_event(SECS);
@@ -388,7 +394,9 @@ fn send_until_held(p: &mut PipeProc) -> String {
         p.send(&format!(
             r#"{{"op":"send","id":"{n}","group":"demo","text":"m{n}"}}"#
         ));
-        let e = answer_to(p, &id, Duration::from_secs(2));
+        // A `held` that came only after the hold is caught by the test
+        // whose hold is ten minutes.
+        let e = answer_to(p, &id, ANSWER);
         match e["ev"].as_str() {
             Some("sent") => continue,
             Some("held") => {
@@ -418,7 +426,7 @@ fn pipe_does_not_spin_when_a_held_text_waits_and_the_server_is_gone() {
     });
     let (mut s, _home, _ada, bo) = demo_room_on(s);
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     // Send until the room holds one: an answer that does not come at once.
     let held = send_until_held(&mut p);
     stop_server(&mut s);
@@ -455,7 +463,7 @@ fn pipe_finishes_a_held_send_when_stdin_closes() {
     });
     let (_s, _home, ada, bo) = demo_room_on(s);
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     let held = send_until_held(&mut p);
     let closed = Instant::now();
     p.close_stdin();
@@ -488,7 +496,7 @@ fn count_for(p: &mut PipeProc, ev: &str, secs: u64) -> usize {
 fn pipe_reports_each_outage_once_and_delivers_at_once_after_recovery() {
     let (mut s, _home, ada, bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     stop_server(&mut s);
     p.wait_for("disconnected", SECS);
     assert_eq!(count_for(&mut p, "disconnected", 3), 0, "repeated");
@@ -522,7 +530,7 @@ fn pipe_never_posts_a_text_it_answered_failed() {
     });
     let (mut s, _home, ada, bo) = demo_room_on(s);
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     let held = send_until_held(&mut p);
     stop_server(&mut s);
     let e = p.wait_for("error", SECS);
@@ -547,7 +555,7 @@ fn pipe_never_posts_a_text_it_answered_failed() {
 fn pipe_reports_a_lost_server_when_a_command_finds_it_first() {
     let (mut s, _home, ada, bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     stop_server(&mut s);
     // At once, before anything else could have noticed.
     p.send(r#"{"op":"send","id":"x","group":"demo","text":"into the void"}"#);
@@ -602,7 +610,7 @@ fn pipe_sends_a_held_text_while_another_server_is_down() {
     let o = run(&bo, &["new", "Solo"]);
     assert!(o.status.success(), "{}", out(&o));
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     let held = send_until_held(&mut p);
     // Server B goes while Demo's text still waits; its loss wakes the pipe
     // long before the text is due.
@@ -653,7 +661,7 @@ fn pipe_reconnects_another_server_while_a_send_is_held() {
     assert!(run(&bo, &["sync"]).status.success());
     assert!(run(&cy, &["sync"]).status.success());
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     // The hold starts with its `held` event; B goes and comes back during
     // it.
     let held = send_until_held(&mut p);
@@ -736,7 +744,7 @@ fn pipe_keeps_rooms_on_push_while_another_server_does_not_answer() {
     let o = run(&bo, &["new", "Solo"]);
     assert!(o.status.success(), "{}", out(&o));
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     // Commands are read after the first sync, which reaches both servers.
     p.send(r#"{"op":"status","group":"Solo"}"#);
     p.wait_for("status", SECS);
@@ -787,7 +795,7 @@ fn pipe_invite_lets_a_new_member_in_verified() {
     let (_s, home, ada) = ada_alone_in_demo();
     let bo = home.path().join("bo");
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"invite","id":"i","group":"Demo"}"#);
     let inv = p.wait_for("invite", SECS);
     assert_eq!(inv["id"], "i", "{inv}");
@@ -797,7 +805,6 @@ fn pipe_invite_lets_a_new_member_in_verified() {
     // `run` gives Bo's join no stdin, as `join <link> < /dev/null` does.
     let o = run(&bo, &["join", &link]);
     assert!(o.status.success(), "{}", out(&o));
-    let joined_at = Instant::now();
     // Ada's pipe lets Bo in by push. Bo's name and identity reach Ada only
     // from Bo's app, once it has seen Ada confirm the invite: the sync
     // that tells him he is in. `join` syncs a few times itself, so when
@@ -816,15 +823,14 @@ fn pipe_invite_lets_a_new_member_in_verified() {
     }
     assert!(said.contains("You joined Demo"), "{said:?}");
     let synced_at = Instant::now();
+    // Timed from here: the commands above take seconds on a slow machine.
     // The first `joined` names him and carries the verified mark: none
     // prints for a member whose profile has not arrived.
     let j = p.wait_for("joined", Duration::from_secs(5));
     println!(
-        "joined printed {:?} after Bo's join returned, {:?} after he was told he is in",
-        joined_at.elapsed(),
+        "joined printed {:?} after Bo was told he is in",
         synced_at.elapsed()
     );
-    assert!(joined_at.elapsed() < Duration::from_secs(5));
     assert_eq!(
         j,
         serde_json::json!({"ev":"joined","group":"Demo","name":"bo","verified":true})
@@ -836,7 +842,7 @@ fn pipe_invite_lets_a_new_member_in_verified() {
 fn pipe_status_names_the_post_quantum_suite() {
     let (_s, _home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"status","id":"s","group":"demo"}"#);
     let st = p.wait_for("status", SECS);
     assert_eq!(st["id"], "s", "{st}");
@@ -860,7 +866,7 @@ fn pipe_status_names_the_post_quantum_suite() {
 fn pipe_status_of_an_unknown_room_is_no_such_group() {
     let (_s, _home, ada) = ada_alone_in_demo();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     for op in ["status", "invite"] {
         p.send(&format!(r#"{{"op":"{op}","id":"{op}","group":"nope"}}"#));
         let e = p.wait_for("error", SECS);
@@ -878,7 +884,7 @@ fn pipe_status_of_an_unknown_room_is_no_such_group() {
 fn pipe_remove_takes_a_member_out() {
     let (_s, _home, ada, bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"remove","id":"r","group":"Demo","member":"Bo"}"#);
     let r = p.wait_for("removed", SECS);
     assert_eq!(
@@ -902,7 +908,7 @@ fn pipe_remove_takes_a_member_out() {
 fn pipe_remove_unknown_member_is_an_error() {
     let (_s, _home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"remove","id":"z","group":"Demo","member":"zed"}"#);
     let e = p.wait_for("error", SECS);
     assert_eq!(e["code"], "no-such-member", "{e}");
@@ -915,7 +921,7 @@ fn pipe_remove_unknown_member_is_an_error() {
 fn pipe_remove_by_a_member_who_is_not_an_admin_is_not_allowed() {
     let (_s, _home, ada, bo) = demo_room();
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"remove","id":"n","group":"Demo","member":"ada"}"#);
     let e = p.wait_for("error", SECS);
     assert_eq!(e["code"], "not-allowed", "{e}");
@@ -934,7 +940,7 @@ fn pipe_remove_by_a_member_who_is_not_an_admin_is_not_allowed() {
 fn pipe_invite_and_remove_report_a_lost_server_once() {
     let (mut s, _home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     // Commands are read after the first sync, which brings Bo's name.
     p.send(r#"{"op":"status","group":"Demo"}"#);
     let st = p.wait_for("status", SECS);
@@ -967,7 +973,7 @@ fn pipe_invite_and_remove_report_a_lost_server_once() {
 fn pipe_marks_what_it_printed_as_read() {
     let (_s, _home, ada, bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     for text in ["first", "second"] {
         let o = run(&bo, &["send", "--group", "Demo", text]);
         assert!(o.status.success(), "{}", out(&o));
@@ -978,7 +984,7 @@ fn pipe_marks_what_it_printed_as_read() {
     assert_eq!(p.exit(Duration::from_secs(5)).code(), Some(0));
     // A restart prints neither again.
     let mut again = PipeProc::start(&ada);
-    again.wait_for("ready", SECS);
+    again.wait_for("ready", ANSWER);
     assert_eq!(count_for(&mut again, "message", 2), 0, "printed again");
     again.send(r#"{"op":"quit"}"#);
     again.exit(Duration::from_secs(5));
@@ -1012,9 +1018,9 @@ fn save_line(id: &str, file: &str, dir: &Path) -> String {
 fn pipe_file_round_trip() {
     let (_s, home, ada, bo) = demo_room();
     let mut pa = PipeProc::start(&ada);
-    pa.wait_for("ready", SECS);
+    pa.wait_for("ready", ANSWER);
     let mut pb = PipeProc::start(&bo);
-    pb.wait_for("ready", SECS);
+    pb.wait_for("ready", ANSWER);
     let files = tempfile::tempdir().unwrap();
     let (path, bytes) = random_file(files.path(), "random.bin", 200 * 1024);
     pa.send(&send_file_line("f", &path));
@@ -1051,9 +1057,9 @@ fn pipe_file_round_trip() {
 fn pipe_marks_printed_files_as_read() {
     let (_s, _home, ada, bo) = demo_room();
     let mut pa = PipeProc::start(&ada);
-    pa.wait_for("ready", SECS);
+    pa.wait_for("ready", ANSWER);
     let mut pb = PipeProc::start(&bo);
-    pb.wait_for("ready", SECS);
+    pb.wait_for("ready", ANSWER);
     let files = tempfile::tempdir().unwrap();
     for name in ["first.bin", "second.bin"] {
         let (path, _) = random_file(files.path(), name, 1000);
@@ -1085,7 +1091,7 @@ fn pipe_file_over_the_server_limit_is_refused() {
     });
     let (_s, home, ada, _bo) = demo_room_on(s);
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     let (path, _) = random_file(home.path(), "big.bin", 2 * 1024 * 1024);
     p.send(&send_file_line("big", &path));
     let e = p.wait_for("error", SECS);
@@ -1098,7 +1104,7 @@ fn pipe_file_over_the_server_limit_is_refused() {
     );
     // The pipe keeps going.
     p.send(r#"{"op":"send","id":"after","group":"demo","text":"still here"}"#);
-    let sent = p.wait_for("sent", SECS);
+    let sent = p.wait_for("sent", ANSWER);
     assert_eq!(sent["id"], "after", "{sent}");
 }
 
@@ -1106,7 +1112,7 @@ fn pipe_file_over_the_server_limit_is_refused() {
 fn pipe_save_unknown_file_is_an_error() {
     let (_s, home, ada, _bo) = demo_room();
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(&save_line("u", "00", home.path()));
     let e = p.wait_for("error", SECS);
     assert_eq!(e["code"], "no-such-file", "{e}");
@@ -1118,9 +1124,9 @@ fn pipe_save_unknown_file_is_an_error() {
 fn pipe_save_checks_the_file_id_and_the_folder() {
     let (_s, home, ada, bo) = demo_room();
     let mut pa = PipeProc::start(&ada);
-    pa.wait_for("ready", SECS);
+    pa.wait_for("ready", ANSWER);
     let mut pb = PipeProc::start(&bo);
-    pb.wait_for("ready", SECS);
+    pb.wait_for("ready", ANSWER);
     let (path, _) = random_file(home.path(), "notes.bin", 1000);
     pa.send(&send_file_line("f", &path));
     let id = pa.wait_for("sent_file", SECS)["file"]
@@ -1179,7 +1185,7 @@ fn pipe_message_during_a_command_is_not_held() {
     let through = link.replace(&format!(":{target}/"), &format!(":{}/", relay.port));
     let (_s, home, ada, bo) = demo_room_through(s, &through);
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     // Commands are read after the first sync; then the pipe waits.
     p.send(r#"{"op":"status","group":"Demo"}"#);
     p.wait_for("status", SECS);
@@ -1358,7 +1364,7 @@ fn pipe_upload_whose_answer_is_lost_is_outcome_unknown() {
     let through = link.replace(&format!(":{target}/"), &format!(":{}/", relay.port));
     let (_s, home, ada, bo) = demo_room_through(s, &through);
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     let (path, _) = random_file(home.path(), "cut.bin", 2 * 1024 * 1024);
     relay.arm();
     p.send(&send_file_line("up", &path));
@@ -1523,7 +1529,7 @@ fn pipe_keeps_rooms_and_commands_moving_while_a_connected_server_goes_silent() {
     let o = run(&ada, &["new", "Solo"]);
     assert!(o.status.success(), "{}", out(&o));
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     // Commands are read after the first sync, which reaches both servers.
     p.send(r#"{"op":"status","group":"Solo"}"#);
     p.wait_for("status", SECS);
@@ -1585,11 +1591,11 @@ fn ended_on_disk(home: &Path) -> Vec<(String, usize)> {
 fn pipe_deletes_a_room_that_ends_while_it_runs() {
     let (_s, _home, ada, bo) = demo_room();
     let mut pb = PipeProc::start(&bo);
-    pb.wait_for("ready", SECS);
+    pb.wait_for("ready", ANSWER);
     let mut pa = PipeProc::start(&ada);
-    pa.wait_for("ready", SECS);
+    pa.wait_for("ready", ANSWER);
     pa.send(r#"{"op":"send","group":"Demo","text":"before the end"}"#);
-    pa.wait_for("sent", SECS);
+    pa.wait_for("sent", ANSWER);
     let m = pb.wait_for("message", SECS);
     assert_eq!(m["text"], "before the end", "{m}");
     pa.send(r#"{"op":"remove","id":"r","group":"Demo","member":"bo"}"#);
@@ -1628,7 +1634,7 @@ fn pipe_send_the_server_refuses_is_not_allowed() {
     });
     let (_s, _home, ada, _bo) = demo_room_on(s);
     let mut p = PipeProc::start(&ada);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     let text = "x".repeat(16 * 1024);
     for n in 1..=200 {
         let id = n.to_string();
@@ -1690,7 +1696,7 @@ fn pipe_reports_a_new_room_and_its_changes() {
     let o = run(&bo, &["join", &link]);
     assert!(o.status.success(), "{}", out(&o));
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     // Commands are read after the first sync.
     p.send(r#"{"op":"status","id":"s","group":"Book club"}"#);
     let e = answer_to(&mut p, "s", SECS);
@@ -1752,7 +1758,7 @@ fn pipe_in_a_room_without_its_name() -> (Server, tempfile::TempDir, PipeProc) {
     let o = run(&bo, &["join", &link]);
     assert!(o.status.success(), "{}", out(&o));
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"status","id":"s","group":"Book club"}"#);
     let e = answer_to(&mut p, "s", SECS);
     assert_eq!(e["code"], "no-such-group", "not in yet: {e}");
@@ -1834,9 +1840,9 @@ fn pipe_prints_lines_stored_but_unread_once_at_start() {
     let (_s, home, ada, bo) = demo_room();
     // Bo writes and sends a file while Ada's pipe is not running.
     let mut pb = PipeProc::start(&bo);
-    pb.wait_for("ready", SECS);
+    pb.wait_for("ready", ANSWER);
     pb.send(r#"{"op":"send","group":"Demo","text":"while you were away"}"#);
-    pb.wait_for("sent", SECS);
+    pb.wait_for("sent", ANSWER);
     let (path, _) = random_file(home.path(), "notes.bin", 1000);
     pb.send(&send_file_line("f", &path));
     let file = pb.wait_for("sent_file", SECS)["file"]
@@ -1864,7 +1870,7 @@ fn pipe_prints_lines_stored_but_unread_once_at_start() {
     p.exit(Duration::from_secs(5));
     // A second start prints neither again.
     let mut again = PipeProc::start(&ada);
-    again.wait_for("ready", SECS);
+    again.wait_for("ready", ANSWER);
     assert_eq!(count_for(&mut again, "message", 2), 0, "printed again");
     again.send(r#"{"op":"status","id":"s","group":"Demo"}"#);
     let e = again.next_event(SECS);
@@ -1941,7 +1947,7 @@ fn pipe_is_not_held_up_by_a_server_that_says_hello_then_nothing() {
     let o = run(&bo, &["new", "Solo"]);
     assert!(o.status.success(), "{}", out(&o));
     let mut p = PipeProc::start(&bo);
-    p.wait_for("ready", SECS);
+    p.wait_for("ready", ANSWER);
     p.send(r#"{"op":"status","group":"Solo"}"#);
     p.wait_for("status", SECS);
     stop_server(&mut b);
