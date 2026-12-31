@@ -2473,7 +2473,9 @@ mod tests {
     async fn a_new_text_stopped_behind_two_held_texts_keeps_both_words() {
         let srv = socketchat_testkit::TestServer::start_with(|c| {
             c.rate_burst_messages = 1;
-            c.rate_seconds_per_message = 10;
+            // An admin waits a tenth of this, 4 s: long enough that the first
+            // text is still held when Bo is out and the second is typed.
+            c.rate_seconds_per_message = 40;
         })
         .await;
         let proxy = socketchat_testkit::CutProxy::start(srv.addr()).await;
