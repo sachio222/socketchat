@@ -7,7 +7,7 @@ Status: in progress on branch `pipe-mode` (plan `docs/superpowers/plans/2026-12-
 - **Users:** a program that wants to stay connected to Socketchat: the Ephemeral chat page on socketchat.org (through unkernel's pty/pipes) and AI agents or scripts.
 - **Use cases:** send and receive messages and files in real time, invite people, see who is in a room, remove someone.
 - **Scale:** one process per profile; rooms of up to a few dozen people; messages up to the server's frame limit.
-- **Latency:** anything another member does reaches stdout within 3 seconds of the server accepting it (Jake's requirement: no delay). A quiet room checks in every 60 seconds.
+- **Latency:** anything another member does reaches stdout within 3 seconds of the server accepting it (a requirement: no delay). A quiet room checks in every 60 seconds.
 - **Out of scope:** reading the passphrase from stdin; running the chat screen at the same time on the same profile (the profile lock forbids it); persistence beyond what the profile already stores.
 
 ## 2. Boundary map

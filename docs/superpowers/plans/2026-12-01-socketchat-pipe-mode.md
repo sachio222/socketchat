@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.98.1, tokio (already a dependency), serde and serde_json (workspace dependencies already in the lockfile), clap, the existing CLI integration test harness in `crates/socketchat/tests/`.
 
-**Spec:** `/Users/jupiter/dev/agent_workspaces/Main/01 Projects/GitHub Pinned/notes/site/socketchat.org/docs/specs/2026-12-01-ephemeral-chat-design.md`, section 6.2, and section 12 (binary checksum). This is plan 1 of 3; the relay and the `/ephemeral/` page have their own plans and consume the protocol defined here.
+**Spec:** the Ephemeral chat design (2026-12-01), section 6.2, and section 12 (binary checksum). This is plan 1 of 3; the relay and the `/ephemeral/` page have their own plans and consume the protocol defined here.
 
 ## Global Constraints
 
@@ -17,10 +17,10 @@
 - Tests come first in every task (CONTRIBUTING.md: "Write tests first").
 - stdout carries only JSON event lines, one per line, UTF-8, `\n` endings. Human text, progress and warnings go to stderr or into `warning` events, never as bare stdout lines.
 - Bad input never ends the process: a malformed line or an unknown op answers an `error` event and the loop continues. The process exits 0 on stdin EOF or `{"op":"quit"}`.
-- Everything that happens is delivered at once: messages, files, join requests, joins and leaves, and room changes reach the loop by server push and are printed as soon as `sync` has read them (Jake, 2026-12-01: no waiting for anyone else to be active). Only a quiet room waits: `IDLE_PIPE` is 60 seconds, the safety check-in when nothing happens (spec 6.2).
+- Everything that happens is delivered at once: messages, files, join requests, joins and leaves, and room changes reach the loop by server push and are printed as soon as `sync` has read them (no waiting for anyone else to be active). Only a quiet room waits: `IDLE_PIPE` is 60 seconds, the safety check-in when nothing happens (spec 6.2).
 - A member who was away gets everything missed, in order, on their next sync.
 - The passphrase comes from `SOCKETCHAT_PASSPHRASE` or the terminal prompt, as every other profile command does; `pipe` never reads it from stdin, because stdin is the command stream.
-- Reader-facing text (CHANGELOG, README, `--help`) follows the `jake-house-writing` skill (`~/.claude/skills/jake-house-writing/SKILL.md`): load it before drafting and run its ship check.
+- Reader-facing text (CHANGELOG, README, `--help`) is in plain, complete sentences.
 
 ## Protocol (decided here; plans 2 and 3 depend on these exact names)
 
@@ -132,7 +132,7 @@ fn error_event_echoes_id_and_op() {
 - [ ] **Step 2: Write the failing tests** in `tests/pipe.rs`:
   - `pipe_starts_with_ready_naming_the_profile`: Ada joins a server with `run(..["join", link])`; `PipeProc::start` for Ada; first event is `{"ev":"ready","name":"ada","version":env!("CARGO_PKG_VERSION")}`.
   - `pipe_send_reaches_the_room`: Ada makes room "Demo" and Bo joins it (CLI); Ada's pipe gets `{"op":"send","id":"1","group":"demo","text":"hello Bo"}`; answer is `sent` with `id:"1"`; Bo's `run(["log","--group","Demo"])` prints `ada: hello Bo`.
-  - `pipe_reports_a_message_within_seconds_by_push`: Ada's pipe running; Bo runs `send --group Demo "from Bo"`; Ada's pipe yields `{"ev":"message","from":"bo","text":"from Bo",...}` within 3 s of Bo's command returning (proves the server's push wakes the 60 s wait at once; Jake's requirement: incoming chats show with no delay).
+  - `pipe_reports_a_message_within_seconds_by_push`: Ada's pipe running; Bo runs `send --group Demo "from Bo"`; Ada's pipe yields `{"ev":"message","from":"bo","text":"from Bo",...}` within 3 s of Bo's command returning (proves the server's push wakes the 60 s wait at once; a requirement: incoming chats show with no delay).
   - `pipe_survives_bad_lines`: send `not json`, `{"op":"dance"}`, a 3 MiB line, and invalid UTF-8 bytes; expect error events `bad-json`, `unknown-op`, `bad-json`, `bad-json` in order; then a valid `send` is answered `sent`.
   - `pipe_answers_back_to_back_commands_in_order`: write two `send` lines in one write with ids `a` and `b`; answers arrive `sent a` then `sent b`.
   - `pipe_unknown_group_is_an_error_event`: `send` to group `nope` answers `{"ev":"error","code":"no-such-group",...}`.
@@ -205,7 +205,7 @@ fn error_event_echoes_id_and_op() {
 **Files:**
 - Modify: `CHANGELOG.md` (new `## 0.7.0 - <date>` section replacing `## Unreleased`, keeping its jiff and advisory entries), `README.md` (the agents and scripts paragraph gains `socketchat pipe`), workspace `version` in `Cargo.toml` to `0.7.0`, version-only snapshots (`cargo insta` for `crates/socketchat-tui/tests/snapshots/*` that show the version).
 
-- [ ] **Step 1:** Load `jake-house-writing` and draft the CHANGELOG entry: lead sentence names `socketchat pipe` and who it is for (programs such as a web page or an agent that want to stay connected); list the commands and events by name; say a quiet connection checks in once a minute. Run the ship check.
+- [ ] **Step 1:** Draft the CHANGELOG entry: lead sentence names `socketchat pipe` and who it is for (programs such as a web page or an agent that want to stay connected); list the commands and events by name; say a quiet connection checks in once a minute.
 - [ ] **Step 2:** Bump the version; run `cargo test --locked --workspace`; accept only snapshot changes that differ by the version string (`cargo insta review`), as commit `bc5dac0` did for 0.6.2.
 - [ ] **Step 3: Run** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check`, `sh scripts/crate-age-check.sh --since <Cargo.lock from main>` — expected: all clean.
-- [ ] **Step 4: Commit** `0.7.0: version, changelog and version-only snapshots`. Tagging `v0.7.0` (which runs the release workflow and the Homebrew publish) is Jake's step; the plan stops here.
+- [ ] **Step 4: Commit** `0.7.0: version, changelog and version-only snapshots`. Tagging `v0.7.0` (which runs the release workflow and the Homebrew publish) is the owner's step; the plan stops here.

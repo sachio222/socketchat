@@ -12,7 +12,7 @@ use super::super::{Input, Read, Reader};
 
 /// What Nyx writes for a file dropped on its window: 66 bytes, the path
 /// in single quotes with its spaces bare, and no paste markers.
-const NYX_DROP: &str = "'/Users/jupiter/Downloads/engineering_interview_cribsheet (1).pdf'";
+const NYX_DROP: &str = "'/Users/someone/Downloads/quarterly_department_newsletter (1).pdf'";
 
 fn press(code: KeyCode, mods: KeyModifiers) -> TermEvent {
     TermEvent::Key(KeyEvent::new(code, mods))
@@ -192,7 +192,7 @@ async fn a_drop_written_as_keys_becomes_a_placeholder_at_once() {
     let (g, _a, mut bo, _dir) = room_with_bo(&srv).await;
     bo.act(Action::Select(g)).await;
     let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("engineering_interview_cribsheet (1).pdf");
+    let p = d.path().join("quarterly_department_newsletter (1).pdf");
     std::fs::write(&p, b"%PDF-1.7").unwrap();
     let drop = format!("'{}'", p.display());
     let before = bo.client.messages(g, 50).len();
@@ -211,7 +211,7 @@ async fn a_drop_written_as_keys_becomes_a_placeholder_at_once() {
     assert_eq!(bo.app.input, "[File 1] ");
     assert_eq!(
         bo.app.status.as_deref(),
-        Some("File 1 is engineering_interview_cribsheet (1).pdf, 8 bytes. Enter sends it.")
+        Some("File 1 is quarterly_department_newsletter (1).pdf, 8 bytes. Enter sends it.")
     );
     assert_eq!(bo.client.messages(g, 50).len(), before, "nothing went");
 }

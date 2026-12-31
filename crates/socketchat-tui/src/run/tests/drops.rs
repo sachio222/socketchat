@@ -303,7 +303,7 @@ async fn a_single_quoted_path_typed_as_keys_is_attached_at_enter() {
     let srv = TestServer::start().await;
     let (g, _a, mut bo, _dir) = room_with_bo(&srv).await;
     bo.act(Action::Select(g)).await;
-    let (_d, p) = files(&[("engineering_interview_cribsheet (1).pdf", b"%PDF-1.7")]);
+    let (_d, p) = files(&[("quarterly_department_newsletter (1).pdf", b"%PDF-1.7")]);
     let before = texts(&bo, g);
     type_text(&mut bo, &format!("'{}'", p[0].display())).await;
     press(&mut bo, KeyCode::Enter).await;
@@ -312,6 +312,6 @@ async fn a_single_quoted_path_typed_as_keys_is_attached_at_enter() {
     press(&mut bo, KeyCode::Enter).await;
     assert_eq!(
         sent_names(&bo, g),
-        vec!["engineering_interview_cribsheet (1).pdf"]
+        vec!["quarterly_department_newsletter (1).pdf"]
     );
 }
