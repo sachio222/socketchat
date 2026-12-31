@@ -1215,7 +1215,8 @@ fn pipe_message_during_a_command_is_not_held() {
     );
     let m = p.wait_for(
         "message",
-        Duration::from_secs(3).saturating_sub(uploaded.elapsed()),
+        // A held text would wait for the pipe's 60 s check-in.
+        ANSWER.saturating_sub(uploaded.elapsed()),
     );
     println!(
         "message printed {:?} after the upload finished",

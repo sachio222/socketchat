@@ -222,6 +222,7 @@ async fn admins_get_ten_times_the_pace_and_no_slow_mode() {
     .await;
     let mut a = e.admin().await;
     let me = a.key.public();
+    let began = std::time::Instant::now();
     assert!(posted(
         &set_rules(&mut a, &[me], RoomSettings::new(WhoCanInvite::Anyone, 3600)).await
     ));
@@ -234,10 +235,12 @@ async fn admins_get_ten_times_the_pace_and_no_slow_mode() {
     let Response::SlowDown { retry_after_ms } = r else {
         panic!("{r:?}")
     };
-    // An admin's refill is ten times a member's: one every 6 seconds.
+    // An admin's refill is ten times a member's: one every 6 seconds. The
+    // time the posts took counts towards it, and a slow computer needs more.
+    let spent = began.elapsed().as_millis() as u64;
     assert!(
-        (5_000..=6_000).contains(&retry_after_ms),
-        "{retry_after_ms}"
+        (5_999u64.saturating_sub(spent)..=6_000).contains(&u64::from(retry_after_ms)),
+        "told to wait {retry_after_ms} ms, {spent} ms after the first post"
     );
 }
 

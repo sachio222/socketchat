@@ -59,14 +59,20 @@ async fn requests_are_answered_while_the_sweep_runs() {
         .unwrap();
         t.commit().unwrap();
     }
-    let c = Conn::connect("127.0.0.1", s.addr().port(), s.fpr())
-        .await
-        .unwrap();
+    let (port, fpr) = (s.addr().port(), s.fpr());
+    let mut c = Conn::connect("127.0.0.1", port, fpr).await.unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let stop = done.clone();
     let probe = tokio::spawn(async move {
         let (mut most, mut asked, mut wrong) = (Duration::ZERO, 0usize, Vec::new());
+        let mut opened = Instant::now();
         while !stop.load(Ordering::SeqCst) {
+            // The server closes a connection that has not signed in after
+            // 60 s, and on a slow computer the cleanup takes longer.
+            if opened.elapsed() > Duration::from_secs(20) {
+                c = Conn::connect("127.0.0.1", port, fpr).await.unwrap();
+                opened = Instant::now();
+            }
             let t = Instant::now();
             let r = c.prove(&KeyPair::generate()).await;
             most = most.max(t.elapsed());
