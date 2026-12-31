@@ -9,13 +9,13 @@ const lines = el('div', { class: 'lines', role: 'log', 'aria-live': 'polite', 'a
 const typing = typingBox();
 const note = el('div', { class: 'note', role: 'status' });
 const helper = makeHelper(answers(chat.helper));
-const priv = el('p', {}, `Only you and ${shop} can read this.`);
+const priv = el('p', {}, `Only you and the people at ${shop} can read this.`);
 const why = el('ul', { hidden: true },
   el('li', {}, 'Your browser locks each message before it leaves, and only the shop\'s own devices can open it.'),
   el('li', {}, 'The lock combines ML-KEM-768 with X25519, so a message recorded today should stay closed to a future quantum computer.'),
   el('li', {}, 'The chat server sees when you type, when you send and your internet address, because it has to pass messages along.'),
   el('li', {}, 'This website\'s own page runs beside the chat, so avoid typing card numbers here.'),
-  el('li', {}, 'The chat goes from this browser by itself, but the browser\'s history still shows this website. If you\'re planning a surprise, use a private window.'));
+  el('li', {}, 'This chat erases itself, but your browser\'s history still shows this website. If you\'re planning a surprise, use a private window.'));
 const more = el('button', { type: 'button', class: 'pq', 'aria-expanded': 'false', onclick: () => {
   why.hidden = !why.hidden;
   more.setAttribute('aria-expanded', String(!why.hidden));
@@ -124,7 +124,7 @@ function makeHelper(list) {
         return;
       }
       finish?.();
-      said.append(el('p', { class: 'mid' }, `${shop} answers from here, without seeing what you asked the helper.`));
+      said.append(el('p', { class: 'mid' }, `A person at ${shop} answers from here. They can't see what you asked the helper, so ask again if you still need to know.`));
     },
   };
 }
@@ -163,7 +163,7 @@ function keepBar() {
     const some = v.lines.length > 0;
     if (some) erased = false;
     else sure = false;
-    const end = v.leaving ? 'Gone when you leave this website or close this tab' : `Erases itself in ${rest()}`;
+    const end = v.leaving ? 'This chat will be erased when you close this tab or leave this website. Copy anything you need first.' : `This chat will be erased in ${rest()}. Copy anything you need before then.`;
     const kind = some ? (sure ? 'sure' : end) : v.can_leave ? `choose ${v.leaving}` : '';
     if (kind === drawn) return;
     drawn = kind;
@@ -173,11 +173,12 @@ function keepBar() {
       const c = el('input', { type: 'checkbox', onchange: () => ask('leaving', c.checked) });
       c.checked = v.leaving;
       box.replaceChildren(el('label', {}, c, 'Forget this chat when I leave'),
-        v.leaving ? el('p', {}, 'Good on a computer you share. An answer can only reach you while this tab is open.') : '');
+        v.leaving ? el('p', {}, 'Use this on a computer you share. Keep this tab open until you have your answer, because closing it erases the chat.') : '');
       if (had) c.focus();
     } else if (sure) {
       const no = small('Keep it', turn(false));
-      box.replaceChildren(el('p', {}, `Erase this chat here? ${shop} keeps its copy, and a later answer can't reach you.`),
+      box.replaceChildren(el('p', {}, el('b', {}, 'Erase this chat from your browser?')),
+        el('p', {}, 'This clears your side of the chat, so the next person to use this browser won\'t see it. New replies won\'t show either, so get your answer first.'),
         el('div', { class: 'two' }, small('Erase chat', erase, 'b dark'), no));
       no.focus({ preventScroll: true });
     } else {
@@ -220,7 +221,7 @@ function status(v) {
     return ['clock', 'Not sent yet. Keep this page open and it sends itself when the connection is back.'];
   }
   // Nobody should leave while the answer is being written.
-  if (last?.who === 'me' && !v.typing && v.leaving) return ['check', 'Sent. Keep this tab open, or the answer can\'t reach you.'];
+  if (last?.who === 'me' && !v.typing && v.leaving) return ['check', 'Sent. Keep this tab open until you have your answer, because closing it erases the chat.'];
   if (last?.who === 'me' && !v.typing) return ['check', 'Sent. You can close this, then come back in this browser to read the reply.'];
   return null;
 }
@@ -261,7 +262,7 @@ function show(v) {
     note.replaceChildren(
       closed ? el('div', { class: 'shut' }, el('b', {}, closed[0]), el('p', {}, closed[1]))
         : s ? el('p', { class: 'st' }, icon(s[0]), el('span', {}, s[1]))
-          : bar.erased() ? el('p', { class: 'hint' }, `Erased from this browser. ${shop} keeps its copy, and your browser history still shows this website.`)
+          : bar.erased() ? el('p', { class: 'hint' }, 'This chat is gone from your browser. The history still shows that you visited this website, so clear that too if you share this computer.')
           : v.lines.length || helper ? '' : el('p', { class: 'hint' }, 'Ask away. You don\'t need to give a name, an email or a phone number.'));
   }
   if (end) scroll.scrollTop = scroll.scrollHeight;

@@ -70,21 +70,21 @@ await w.finish(async () => {
     await openChat(cust);
     await write(cust, RINGS);
     await saysSent(cust);
-    await cust.until(bar('Erases itself in 7 days'), 'the week');
+    await cust.until(bar('This chat will be erased in 7 days'), 'the week');
     same(await holds(cust), ['customer', 'until']);
     await openLatest(owner, RINGS);
     await reply(owner, 'We keep secrets well');
     await sees(cust, 'We keep secrets well');
-    await cust.until(bar('Erases itself in 24 hours'), 'the day');
+    await cust.until(bar('This chat will be erased in 24 hours'), 'the day');
     await look(cust, 'e1-day');
   });
 
   await w.step('an answer that arrives behind a closed window counts as unread', async () => {
     await cust.run(`${ROOT}.querySelector('.x').click()`);
     await reply(owner, 'Shall I put one aside?');
-    await cust.until(bar('Erases itself in 7 days'), 'the week');
+    await cust.until(bar('This chat will be erased in 7 days'), 'the week');
     await openChat(cust);
-    await cust.until(bar('Erases itself in 24 hours'), 'the day');
+    await cust.until(bar('This chat will be erased in 24 hours'), 'the day');
   });
 
   await w.step('an answer in a tab behind other tabs counts as unread until someone looks', async () => {
@@ -92,9 +92,9 @@ await w.finish(async () => {
     await turn(true);
     await reply(owner, 'It stays here until Friday');
     await sees(cust, 'It stays here until Friday');
-    await cust.until(bar('Erases itself in 7 days'), 'the week');
+    await cust.until(bar('This chat will be erased in 7 days'), 'the week');
     await turn(false);
-    await cust.until(bar('Erases itself in 24 hours'), 'the day');
+    await cust.until(bar('This chat will be erased in 24 hours'), 'the day');
   });
 
   await w.step('a day later the shop\'s page erases it, though nobody opens the chat', async () => {
@@ -121,7 +121,7 @@ await w.finish(async () => {
     await openLatest(owner, 'Open all day');
     await reply(owner, 'So are we');
     await sees(p, 'So are we');
-    await p.until(bar('Erases itself in 24 hours'), 'the day');
+    await p.until(bar('This chat will be erased in 24 hours'), 'the day');
     await ahead(p, 24 * HOUR + 5);
     await p.until(nothing, 'an empty window');
     await waitHolds(p, []);
@@ -136,14 +136,14 @@ await w.finish(async () => {
     await saysSent(cust);
     await openLatest(owner, 'Delete me');
     await hit(cust, 'Erase');
-    await cust.until(bar('can\'t reach you'), 'the question');
+    await cust.until(bar('This clears your side of the chat'), 'the question');
     await look(cust, 'e2-sure');
     await hit(cust, 'Keep it');
     same((await lines(cust)).length, 1);
     await hit(cust, 'Erase');
     await hit(cust, 'Erase chat');
     await cust.until(nothing, 'an empty window');
-    await cust.until(`${ROOT}.querySelector('.note').innerText.includes('browser history')`, 'what is left');
+    await cust.until(`${ROOT}.querySelector('.note').innerText.includes('history still shows')`, 'what is left');
     await waitHolds(cust, []);
     await look(cust, 'e3-erased');
     await owner.until(has('This chat is closed'), 'the note');
@@ -164,12 +164,12 @@ await w.finish(async () => {
     await cust.until(bar('Forget this chat when I leave'), 'the choice');
     await look(cust, 'e4-choice');
     await chooseLeave(cust);
-    await cust.until(bar('only reach you while this tab is open'), 'the advice');
+    await cust.until(bar('Keep this tab open until you have your answer'), 'the advice');
     await look(cust, 'e4-chosen');
     await write(cust, 'Not at home');
     await saysStay(cust);
     same(await holds(cust), ['tab']);
-    await cust.until(bar('Gone when you leave'), 'the promise');
+    await cust.until(bar('This chat will be erased when you close this tab'), 'the promise');
     await look(cust, 'e5-leaving');
     await cust.go(`${w.SHOP}/another`);
     await openChat(cust);
@@ -234,7 +234,7 @@ await w.finish(async () => {
     await openLatest(owner, 'For one hour');
     await reply(owner, 'Quick then');
     await sees(p, 'Quick then');
-    await p.until(bar('Erases itself in 60 minutes'), 'the hour');
+    await p.until(bar('This chat will be erased in 60 minutes'), 'the hour');
     await look(p, 'e8-phone-hour');
     await p.close();
   });

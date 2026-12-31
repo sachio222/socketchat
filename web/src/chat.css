@@ -49,6 +49,8 @@ header b{font-size:17px;font-weight:600;overflow-wrap:anywhere}
 .keep label+p{padding-left:30px}
 .one,.two{display:flex;align-items:center;gap:10px}
 .one{justify-content:space-between}
+.keep p,.priv p{text-wrap:pretty}
+.keep p+p{padding-top:4px}
 .two{padding-top:10px}
 .b{min-height:40px;padding:0 14px;border:1px solid #8f8b80;border-radius:10px;background:#fff;color:#1b1b1d;font-weight:600;flex:none}
 .b:hover{background:#f3f1ec}
